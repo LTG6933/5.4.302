@@ -122,6 +122,14 @@ jobs:
             python3 "$KF/fix_task_mmu.py" fs/proc/task_mmu.c || exit 1
             grep -n "susfs_is_inode_sus_kstat\|susfs_sus_kstat_spoof_show_map_vma" fs/proc/task_mmu.c | head -4
           fi
+          echo "=== 1c) namei/exec/open 等文件的 i_state 判定换成 2.4.0 接口 ==="
+          if [ -f "$KF/fix_namei.py" ]; then
+            for f in fs/namei.c fs/exec.c fs/open.c fs/read_write.c fs/namespace.c fs/super.c fs/notify/fanotify/fanotify.c; do
+              if [ -f "$f" ]; then
+                python3 "$KF/fix_namei.py" "$f" || exit 1
+              fi
+            done
+          fi
           echo "=== 2) 清理 1.5.x 的 susfs_task_state 引用 ==="
           mapfile -t FILES < <(grep -rl "susfs_task_state" --include='*.c' --include='*.h' . 2>/dev/null || true)
           for f in "${FILES[@]}"; do
