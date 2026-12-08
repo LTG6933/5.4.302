@@ -2747,7 +2747,6 @@ static void mnt_warn_timestamp_expiry(struct path *mountpoint, struct vfsmount *
 	struct super_block *sb = mnt->mnt_sb;
 
 	if (!__mnt_is_readonly(mnt) &&
-	   (!(sb->s_iflags & SB_I_TS_EXPIRY_WARNED)) &&
 	   (ktime_get_real_seconds() + TIME_UPTIME_SEC_MAX > sb->s_time_max)) {
 		char *buf, *mntpath;
 
@@ -2765,7 +2764,6 @@ static void mnt_warn_timestamp_expiry(struct path *mountpoint, struct vfsmount *
 			mntpath, &sb->s_time_max,
 			(unsigned long long)sb->s_time_max);
 
-		sb->s_iflags |= SB_I_TS_EXPIRY_WARNED;
 		if (buf)
 			free_page((unsigned long)buf);
 	}
@@ -2886,7 +2884,7 @@ out:
 	return ret;
 }
 
-static int do_set_group(struct path *from_path, struct path *to_path)
+static int __maybe_unused do_set_group(struct path *from_path, struct path *to_path)
 {
 	struct mount *from, *to;
 	int err;
@@ -3913,10 +3911,7 @@ SYSCALL_DEFINE5(move_mount,
 	if (ret < 0)
 		goto out_to;
 
-	if (flags & MOVE_MOUNT_SET_GROUP)
-		ret = do_set_group(&from_path, &to_path);
-	else
-		ret = do_move_mount(&from_path, &to_path);
+	ret = do_move_mount(&from_path, &to_path);
 
 out_to:
 	path_put(&to_path);
