@@ -84,16 +84,14 @@ jobs:
           set -e
           cd kernel
           P="$GITHUB_WORKSPACE/susfs_2.4.0_5.4.302_port.patch"
-          if git apply --check "$P" 2>/dev/null; then
-            git apply --whitespace=nowarn "$P"
-          else
-            echo "git apply precheck failed, fallback to patch --fuzz=2"
-            patch -p1 --fuzz=2 --forward --no-backup-if-mismatch < "$P" || true
+          head -3 "$P"
+          if ! patch -p1 --batch --forward --no-backup-if-mismatch < "$P"; then
+            echo "patch failed, rej files:"
+            find . -name '*.rej' | head -20
+            exit 1
           fi
           REJ=$(find . -name '*.rej' | head -20)
-          if [ -n "$REJ" ]; then
-            echo "conflicts:"; echo "$REJ"; exit 1
-          fi
+          if [ -n "$REJ" ]; then echo "conflicts:"; echo "$REJ"; exit 1; fi
           echo "SUSFS patch applied"
           git clone --depth 1 -b builtin-new https://github.com/SukiSU-Nova/SukiSU-Nova.git KernelSU
           ln -sfn "$(realpath --relative-to=drivers KernelSU/kernel)" drivers/kernelsu
