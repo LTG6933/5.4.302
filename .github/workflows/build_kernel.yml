@@ -72,7 +72,8 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y bc bison flex libssl-dev libelf-dev zip unzip rsync \
             device-tree-compiler lz4 cpio python3 perl ccache \
-            gcc-aarch64-linux-gnu gcc-arm-linux-gnueabi
+            gcc-aarch64-linux-gnu gcc-arm-linux-gnueabi \
+            dwarves pahole || true
 
       - name: Fetch AOSP clang (sparse)
         run: |
@@ -259,6 +260,15 @@ jobs:
               echo "defconfig 生成失败：arch/arm64/configs/${{ inputs.defconfig }} 不存在？"
               ls arch/arm64/configs/ | head -20
               exit 1
+            fi
+          fi
+          if grep -q "^CONFIG_DEBUG_INFO_BTF=y" out/.config; then
+            if command -v pahole >/dev/null 2>&1; then
+              echo "pahole 可用: $(pahole --version 2>/dev/null || echo unknown)"
+            else
+              echo "pahole 缺失，关闭 CONFIG_DEBUG_INFO_BTF"
+              scripts/config --file out/.config -d DEBUG_INFO_BTF
+              mkv olddefconfig 2>&1 | tail -2
             fi
           fi
           if ! mkv "$TARGET" 2>&1 | tee ../build.log; then
