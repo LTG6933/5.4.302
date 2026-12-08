@@ -632,15 +632,10 @@ diff -ruN a/fs/namespace.c b/fs/namespace.c
  	new = copy_tree(old, old->mnt.mnt_root, copy_flags);
  	if (IS_ERR(new)) {
  		namespace_unlock();
-@@ -4165,3 +4378,48 @@
+@@ -4165,3 +4378,43 @@
  	.install	= mntns_install,
  	.owner		= mntns_owner,
  };
-+
-+#ifdef CONFIG_SYSCTL
-+fs_initcall(init_fs_namespace_sysctls);
-+
-+#endif /* CONFIG_SYSCTL */
 +
 +#ifdef CONFIG_KSU_SUSFS
 +/* - To retrieve the non sus mnt_id from mount */
