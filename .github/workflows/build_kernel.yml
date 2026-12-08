@@ -110,7 +110,7 @@ jobs:
           cp "$KF/include/linux/susfs_def.h" include/linux/susfs_def.h
           grep -m1 SUSFS_VERSION include/linux/susfs.h
           echo "  -- 覆盖只用 SUSFS 逻辑的文件 --"
-          for f in fs/notify/fdinfo.c fs/proc/fd.c fs/stat.c fs/statfs.c fs/namespace.c; do
+          for f in fs/notify/fdinfo.c fs/proc/fd.c fs/stat.c fs/statfs.c fs/namespace.c fs/proc_namespace.c; do
             if [ -f "$KF/$f" ]; then
               mkdir -p "$(dirname "$f")"
               cp "$KF/$f" "$f"
@@ -148,6 +148,10 @@ jobs:
             if [ -n "$HIT" ]; then echo "  [!] $sym 残留:"; echo "$HIT"; fi
           done
           echo "  扫描完成"
+          echo "=== 2c) 扫描 DEFAULT_SUS_MNT_* 旧挂载 ID 宏 ==="
+          SUSMNT=$(grep -rn "DEFAULT_SUS_MNT" --include='*.c' --include='*.h' fs mm kernel security drivers net 2>/dev/null | head -8 || true)
+          if [ -n "$SUSMNT" ]; then echo "DEFAULT_SUS_MNT_* 残留:"; echo "$SUSMNT"; exit 1; fi
+          echo "  挂载 ID 宏已统一"
           echo "=== 3) 补 SUSFS Kconfig ==="
           if ! grep -q "^config KSU_SUSFS$" drivers/kernelsu/Kconfig; then
             cat "$KF/susfs_kconfig.txt" >> drivers/kernelsu/Kconfig
