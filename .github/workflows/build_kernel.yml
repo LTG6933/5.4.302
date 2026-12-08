@@ -84,7 +84,12 @@ jobs:
           set -e
           cd kernel
           P="$GITHUB_WORKSPACE/susfs_2.4.0_5.4.302_port.patch"
+          echo "=== patch self-check ==="
+          echo "sha256 : $(sha256sum "$P" | cut -c1-12)"
+          echo "lines  : $(wc -l < "$P")"
+          echo "bytes  : $(stat -c%s "$P")"
           head -3 "$P"
+          grep -c '^+.*find_vma(mm, start_vaddr)' "$P" || true
           if ! patch -p1 --batch --forward --no-backup-if-mismatch < "$P"; then
             echo "patch failed, rej files:"
             find . -name '*.rej' | head -20
