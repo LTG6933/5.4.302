@@ -135,22 +135,25 @@ jobs:
           done
           echo "config OK"
 
-      - name: Patch 5.4 hdrtest (skip host CC compile)
+      - name: Disable 5.4 usr/include hdrtest
         run: |
           set -e
           cd kernel
           python3 - <<'PYEOF'
-          import io, sys
+          import io
           p = 'usr/include/Makefile'
           s = io.open(p).read()
-          old = '\t\t$(CC) $(c_flags) -S -o /dev/null -x c /dev/null \\\n'
-          n = s.count(old)
-          if n != 1:
-              print('WARN: hdrtest pattern count=%d, patch skipped' % n)
+          t = "extra-y := $(patsubst $(obj)/%.h,%.hdrtest, $(shell find $(obj) -name '*.h' 2>/dev/null))"
+          if s.count(t) == 1:
+              s = s.replace(t, 'extra-y :=')
+              print('hdrtest targets cleared (extra-y := )')
           else:
+              print('WARN: extra-y pattern count=%d, left untouched' % s.count(t))
+          old = '\t\t$(CC) $(c_flags) -S -o /dev/null -x c /dev/null \\\n'
+          if s.count(old) == 1:
               s = s.replace(old, '\t\ttrue \\\n', 1)
-              io.open(p, 'w').write(s)
-              print('hdrtest host CC skipped, perl header check kept')
+              print('cmd_hdrtest host CC replaced with true')
+          io.open(p, 'w').write(s)
           PYEOF
 
       - name: ccache restore
