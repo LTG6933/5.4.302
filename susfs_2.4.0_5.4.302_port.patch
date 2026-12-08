@@ -318,21 +318,29 @@ diff -ruN a/fs/namei.c b/fs/namei.c
  	return dentry;
  }
  
-@@ -3785,6 +3850,18 @@
+@@ -1901,6 +1966,13 @@
+ 		inode = d_backing_inode(path.dentry);
+ 	}
+ 
++#ifdef CONFIG_KSU_SUSFS_SUS_PATH
++	if (path.dentry->d_inode && susfs_is_inode_sus_path(path.dentry->d_inode)) {
++		// - return -ENOENT here since it is walking the sub path of sus path
++		return -ENOENT;
++	}
++#endif // #ifdef CONFIG_KSU_SUSFS_SUS_PATH
++
+ 	return step_into(nd, &path, flags, inode, seq);
+ }
+ 
+@@ -3785,6 +3857,12 @@
  	dentry = __lookup_hash(&last, path->dentry, lookup_flags);
  	if (IS_ERR(dentry))
  		goto unlock;
-+		const char *link;
-+		u64 hash_len;
-+		int type;
 +#ifdef CONFIG_KSU_SUSFS_SUS_PATH
-+		struct dentry *dentry = nd->path.dentry;
-+
-+		if (dentry->d_inode && susfs_is_inode_sus_path(dentry->d_inode)) {
-+			// - No need to dput() here
-+			// - return -ENOENT here since it is walking the sub path of sus path
-+			return -ENOENT;
-+		}
++	if (dentry->d_inode && susfs_is_inode_sus_path(dentry->d_inode)) {
++		error = -ENOENT;
++		goto fail;
++	}
 +#endif // #ifdef CONFIG_KSU_SUSFS_SUS_PATH
  
  	error = -EEXIST;
