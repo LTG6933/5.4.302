@@ -110,7 +110,7 @@ jobs:
           cp "$KF/include/linux/susfs_def.h" include/linux/susfs_def.h
           grep -m1 SUSFS_VERSION include/linux/susfs.h
           echo "  -- 覆盖只用 SUSFS 逻辑的文件 --"
-          for f in fs/notify/fdinfo.c fs/proc/fd.c fs/stat.c fs/statfs.c; do
+          for f in fs/notify/fdinfo.c fs/proc/fd.c fs/stat.c fs/statfs.c fs/namespace.c; do
             if [ -f "$KF/$f" ]; then
               mkdir -p "$(dirname "$f")"
               cp "$KF/$f" "$f"
