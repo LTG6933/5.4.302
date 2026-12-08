@@ -109,6 +109,14 @@ jobs:
           cp "$KF/include/linux/susfs.h" include/linux/susfs.h
           cp "$KF/include/linux/susfs_def.h" include/linux/susfs_def.h
           grep -m1 SUSFS_VERSION include/linux/susfs.h
+          echo "  -- 覆盖只用 SUSFS 逻辑的文件 --"
+          for f in fs/notify/fdinfo.c fs/proc/fd.c; do
+            if [ -f "$KF/$f" ]; then
+              mkdir -p "$(dirname "$f")"
+              cp "$KF/$f" "$f"
+              echo "  覆盖 $f ($(grep -c susfs "$f") 处 susfs)"
+            fi
+          done
           echo "=== 2) 清理 1.5.x 的 susfs_task_state 引用 ==="
           mapfile -t FILES < <(grep -rl "susfs_task_state" --include='*.c' --include='*.h' . 2>/dev/null || true)
           for f in "${FILES[@]}"; do
@@ -116,8 +124,12 @@ jobs:
             sed -i 's/current->susfs_task_state[[:space:]]*&[[:space:]]*TASK_STRUCT_NON_ROOT_USER_APP_PROC/susfs_is_current_app_uid()/g' "$f"
             sed -i 's/current->susfs_task_state[[:space:]]*&[[:space:]]*TASK_STRUCT_ROOT_USER_APP_PROC/0/g' "$f"
           done
-          LEFTOVER=$(grep -rn "susfs_task_state" --include='*.c' --include='*.h' . 2>/dev/null | head -10 || true)
-          if [ -n "$LEFTOVER" ]; then echo "剩余引用:"; echo "$LEFTOVER"; fi
+          echo "=== 2b) 扫描 1.5.x 专属符号残留 ==="
+          for sym in INODE_STATE_SUS_KSTAT INODE_STATE_SUS_MOUNT TASK_STRUCT_NON_ROOT_USER_APP_PROC TASK_STRUCT_ROOT_USER_APP_PROC susfs_task_state; do
+            HIT=$(grep -rn "$sym" --include='*.c' --include='*.h' fs include security mm kernel drivers net 2>/dev/null | head -6 || true)
+            if [ -n "$HIT" ]; then echo "  [!] $sym 残留:"; echo "$HIT"; fi
+          done
+          echo "  扫描完成"
           echo "=== 3) 补 SUSFS Kconfig ==="
           if ! grep -q "^config KSU_SUSFS$" drivers/kernelsu/Kconfig; then
             cat "$KF/susfs_kconfig.txt" >> drivers/kernelsu/Kconfig
