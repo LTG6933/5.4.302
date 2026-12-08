@@ -1,4 +1,4 @@
-name: Build Kernel 5.4.302 (SukiSU Nova v3 + SUSFS 2.4.0)
+name: Build Kernel (odin 5.4.302 / SukiSU Nova v3 + SUSFS 2.4.0)
 
 on:
   workflow_dispatch:
@@ -24,11 +24,26 @@ on:
         required: true
         default: clang-r383902
       build_target:
-        description: 编译目标
+        description: 编译目标（Image 最稳，Image.gz-dtb 会自动回退）
         required: true
-        default: Image.gz-dtb
+        default: Image
       repack_boot:
         description: 是否用 repo 内 boot/boot.img 重打包 new-boot.img
+        type: boolean
+        required: false
+        default: false
+      apply_susfs:
+        description: 是否应用 SUSFS 2.4.0 移植补丁（树内已集成 SUSFS 时填 false）
+        type: boolean
+        required: false
+        default: false
+      apply_defconfig:
+        description: 是否执行 defconfig 追加项与校验（树自带 odin_defconfig 时填 false）
+        type: boolean
+        required: false
+        default: false
+      anykernel_zip:
+        description: 是否用树内 AnyKernel3 打可刷 zip
         type: boolean
         required: false
         default: true
@@ -78,8 +93,13 @@ jobs:
           cd kernel
           git rev-parse --short HEAD > ../kernel_commit.txt
           head -5 Makefile
+          if [ -x scripts/tools/clang-r383902b1/bin/clang ]; then
+            echo "CLANG_BIN=$PWD/scripts/tools/clang-r383902b1/bin" >> "$GITHUB_ENV"
+            echo "使用树内自带 clang-r383902b1"
+          fi
 
       - name: Apply SUSFS 2.4.0 port + integrate SukiSU Nova builtin-new
+        if: ${{ inputs.apply_susfs }}
         run: |
           set -e
           cd kernel
@@ -106,6 +126,7 @@ jobs:
           grep -n "config KSU_SUSFS$" KernelSU/kernel/Kconfig
 
       - name: Apply defconfig and verify
+        if: ${{ inputs.apply_defconfig }}
         run: |
           set -e
           cd kernel
@@ -141,6 +162,7 @@ jobs:
           echo "config OK"
 
       - name: Disable 5.4 usr/include hdrtest
+        continue-on-error: true
         run: |
           set -e
           cd kernel
@@ -171,9 +193,42 @@ jobs:
 
       - name: Build kernel
         run: |
-          set -e
+          set -o pipefail
           cd kernel
           export PATH="$CLANG_BIN:$PATH"
+          TARGET="${{ inputs.build_target }}"
+          mkv() {
+            make -j"$(nproc)" O=out ARCH=arm64 \
+              CC="ccache clang" \
+              CLANG_TRIPLE=aarch64-linux-gnu- \
+              CROSS_COMPILE=aarch64-linux-gnu- \
+              CROSS_COMPILE_ARM32=arm-linux-gnueabi- \
+              LD=ld.lld AR=llvm-ar NM=llvm-nm \
+              OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump STRIP=llvm-strip \
+              "$1"
+          }
+          if ! mkv "$TARGET" 2>&1 | tee ../build.log; then
+            if [ "$TARGET" != "Image" ]; then
+              echo "=== target $TARGET 失败，自动回退 Image ==="
+              mkv Image 2>&1 | tee -a ../build.log
+            else
+              exit 1
+            fi
+          fi
+          echo "---- artifacts ----"
+          ls -l out/arch/arm64/boot/ || true
+
+      - name: Package AnyKernel3 flashable zip
+        if: ${{ inputs.anykernel_zip }}
+        run: |
+          cd kernel
+          export PATH="$CLANG_BIN:$PATH"
+          AK3=scripts/tools/AnyKernel3
+          if [ ! -d "$AK3" ]; then
+            echo "树内未找到 $AK3，跳过 zip 打包"
+            exit 0
+          fi
+          echo "=== 编译模块 ==="
           make -j"$(nproc)" O=out ARCH=arm64 \
             CC="ccache clang" \
             CLANG_TRIPLE=aarch64-linux-gnu- \
@@ -181,9 +236,30 @@ jobs:
             CROSS_COMPILE_ARM32=arm-linux-gnueabi- \
             LD=ld.lld AR=llvm-ar NM=llvm-nm \
             OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump STRIP=llvm-strip \
-            "${{ inputs.build_target }}" 2>&1 | tee ../build.log
-          echo "---- artifacts ----"
-          ls -l out/arch/arm64/boot/ || true
+            modules 2>&1 | tail -15 || echo "WARN: modules 阶段有告警"
+          IMG=""
+          for c in out/arch/arm64/boot/Image out/arch/arm64/boot/Image.gz; do
+            [ -f "$c" ] && IMG="$c" && break
+          done
+          if [ -n "$IMG" ]; then
+            cp "$IMG" "$AK3/"
+            echo "kernel 放入 zip: $IMG"
+          else
+            echo "未找到 Image，跳过 zip"
+            exit 0
+          fi
+          if compgen -G "out/arch/arm64/boot/dts/*/*.dtb" > /dev/null; then
+            mkdir -p "$AK3/dtb"
+            cp out/arch/arm64/boot/dts/*/*.dtb "$AK3/dtb/"
+            echo "dtb 数量: $(ls "$AK3/dtb" | wc -l)"
+          fi
+          MODDIR="$AK3/modules/vendor/lib/modules"
+          mkdir -p "$MODDIR"
+          find out -name '*.ko' -exec cp {} "$MODDIR/" \; 2>/dev/null || true
+          echo "模块数量: $(ls "$MODDIR"/*.ko 2>/dev/null | wc -l)"
+          mkdir -p "$GITHUB_WORKSPACE/artifacts"
+          ( cd "$AK3" && zip -q -r "$GITHUB_WORKSPACE/artifacts/odin-ak3.zip" . -x '.git*' )
+          ls -lh "$GITHUB_WORKSPACE/artifacts/odin-ak3.zip"
 
       - name: ccache save
         if: always()
@@ -203,8 +279,15 @@ jobs:
           cp build.log artifacts/build.log 2>/dev/null || true
           cp kernel_commit.txt artifacts/ 2>/dev/null || true
           ls -lh artifacts
-          if [ -f artifacts/Image ]; then
-            strings artifacts/Image | grep -m1 "SUSFS_VERSION" || echo "WARN: no SUSFS_VERSION string"
+          if [ -f kernel/out/vmlinux ]; then
+            NM_BIN="$CLANG_BIN/llvm-nm"
+            [ -x "$NM_BIN" ] || NM_BIN=nm
+            "$NM_BIN" kernel/out/vmlinux 2>/dev/null | awk '{print $NF}' \
+              | grep -E "^(susfs_|ksu_|ksud)" | sort -u > artifacts/kernel.syms.txt || true
+            echo "SUSFS/KSU 符号数: $(wc -l < artifacts/kernel.syms.txt)"
+            echo "--- 关键符号 ---"
+            grep -E "^susfs_(is_inode_sus_path|add_sus_path|is_current_app_uid)$" artifacts/kernel.syms.txt || echo "WARN: 未找到 susfs_* 核心符号"
+            grep -E "^ksu_handle_execveat$" artifacts/kernel.syms.txt || echo "WARN: 未找到 ksu_handle_execveat"
           fi
 
       - name: Repack boot.img (optional)
