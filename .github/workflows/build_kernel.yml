@@ -32,6 +32,10 @@ on:
         type: boolean
         required: false
         default: false
+      stable_target:
+        description: stable 升级目标版本（如 302；填 0 或留空则跳过升级）
+        required: false
+        default: '302'
       apply_susfs:
         description: 是否应用 SUSFS 2.4.0 移植补丁（树内已集成 SUSFS 时填 false）
         type: boolean
@@ -97,6 +101,16 @@ jobs:
           if [ -x scripts/tools/clang-r383902b1/bin/clang ]; then
             echo "CLANG_BIN=$PWD/scripts/tools/clang-r383902b1/bin" >> "$GITHUB_ENV"
             echo "使用树内自带 clang-r383902b1"
+          fi
+
+      - name: Upgrade to stable target (5.4.302)
+        if: ${{ inputs.stable_target != '' && inputs.stable_target != '0' }}
+        run: |
+          cd kernel
+          if [ -f "$GITHUB_WORKSPACE/kernel_files/apply_stable.sh" ]; then
+            bash "$GITHUB_WORKSPACE/kernel_files/apply_stable.sh" "${{ inputs.stable_target }}"
+          else
+            echo "WARN: 未找到 apply_stable.sh，跳过 stable 升级"
           fi
 
       - name: Apply SUSFS 2.4.0 (odin overlay)
@@ -352,6 +366,10 @@ jobs:
           mkdir -p "$MODDIR"
           find out -name '*.ko' -exec cp {} "$MODDIR/" \; 2>/dev/null || true
           echo "模块数量: $(ls "$MODDIR"/*.ko 2>/dev/null | wc -l)"
+          if [ -f "$GITHUB_WORKSPACE/kernel_files/fix_anykernel.py" ] && [ -f "$AK3/anykernel.sh" ]; then
+            python3 "$GITHUB_WORKSPACE/kernel_files/fix_anykernel.py" "$AK3/anykernel.sh" || exit 1
+            grep -nE "^BLOCK=|^\[ -e /dev/block|^IS_SLOT_DEVICE=|^device.name1=" "$AK3/anykernel.sh" || true
+          fi
           mkdir -p "$GITHUB_WORKSPACE/artifacts"
           ( cd "$AK3" && zip -q -r "$GITHUB_WORKSPACE/artifacts/odin-ak3.zip" . -x '.git*' )
           ls -lh "$GITHUB_WORKSPACE/artifacts/odin-ak3.zip"
