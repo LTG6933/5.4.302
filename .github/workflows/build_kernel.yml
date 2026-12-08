@@ -122,13 +122,18 @@ jobs:
             python3 "$KF/fix_task_mmu.py" fs/proc/task_mmu.c || exit 1
             grep -n "susfs_is_inode_sus_kstat\|susfs_sus_kstat_spoof_show_map_vma" fs/proc/task_mmu.c | head -4
           fi
-          echo "=== 1c) namei/exec/open 等文件的 i_state 判定换成 2.4.0 接口 ==="
+          echo "=== 1c) 全树扫描 i_state 位判定，逐个替换为 2.4.0 接口 ==="
           if [ -f "$KF/fix_namei.py" ]; then
-            for f in fs/namei.c fs/exec.c fs/open.c fs/read_write.c fs/namespace.c fs/super.c fs/notify/fanotify/fanotify.c; do
-              if [ -f "$f" ]; then
-                python3 "$KF/fix_namei.py" "$f" || exit 1
-              fi
+            mapfile -t HITS < <(grep -rl "INODE_STATE_SUS_PATH\|INODE_STATE_OPEN_REDIRECT" \
+              --include='*.c' --include='*.h' fs mm kernel security drivers net ipc block 2>/dev/null || true)
+            echo "命中文件数: ${#HITS[@]}"
+            for f in "${HITS[@]}"; do
+              python3 "$KF/fix_namei.py" "$f" || exit 1
             done
+            LEFT=$(grep -rn "INODE_STATE_SUS_PATH\|INODE_STATE_OPEN_REDIRECT" --include='*.c' --include='*.h' \
+              fs mm kernel security drivers net ipc block 2>/dev/null | head -8 || true)
+            if [ -n "$LEFT" ]; then echo "仍有残留:"; echo "$LEFT"; exit 1; fi
+            echo "全树已清空"
           fi
           echo "=== 2) 清理 1.5.x 的 susfs_task_state 引用 ==="
           mapfile -t FILES < <(grep -rl "susfs_task_state" --include='*.c' --include='*.h' . 2>/dev/null || true)
