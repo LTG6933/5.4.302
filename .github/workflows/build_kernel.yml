@@ -111,7 +111,7 @@ jobs:
           cp "$KF/include/linux/susfs_def.h" include/linux/susfs_def.h
           grep -m1 SUSFS_VERSION include/linux/susfs.h
           echo "  -- 覆盖只用 SUSFS 逻辑的文件 --"
-          for f in fs/notify/fdinfo.c fs/proc/fd.c fs/stat.c fs/statfs.c fs/namespace.c fs/proc_namespace.c; do
+          for f in fs/notify/fdinfo.c fs/proc/fd.c fs/stat.c fs/statfs.c fs/namespace.c fs/proc_namespace.c fs/readdir.c; do
             if [ -f "$KF/$f" ]; then
               mkdir -p "$(dirname "$f")"
               cp "$KF/$f" "$f"
@@ -136,6 +136,17 @@ jobs:
             if [ -n "$LEFT" ]; then echo "仍有残留:"; echo "$LEFT"; exit 1; fi
             echo "全树已清空"
           fi
+          echo "=== 1d) 集成 SukiSU-Nova v3（替换 drivers/kernelsu）==="
+          NOVA_SRC="${RUNNER_TEMP}/nova-src"
+          rm -rf "$NOVA_SRC"
+          git clone --depth 1 -b builtin-new https://github.com/SukiSU-Nova/SukiSU-Nova.git "$NOVA_SRC" 2>&1 | tail -2
+          if [ ! -f "$NOVA_SRC/kernel/ksu.c" ]; then echo "Nova 克隆失败，kernel/ksu.c 不存在"; exit 1; fi
+          rm -rf drivers/kernelsu
+          mkdir -p drivers/kernelsu
+          cp -a "$NOVA_SRC/kernel/." drivers/kernelsu/
+          echo "  Nova 文件数: $(find drivers/kernelsu -name '*.c' -o -name '*.h' | wc -l)"
+          echo "  Nova SUSFS 开关数: $(grep -c '^config KSU_SUSFS' drivers/kernelsu/Kconfig)"
+          grep -m1 "VERSION_BASE" drivers/kernelsu/Makefile || true
           echo "=== 2) 清理 1.5.x 的 susfs_task_state 引用 ==="
           mapfile -t FILES < <(grep -rl "susfs_task_state" --include='*.c' --include='*.h' . 2>/dev/null || true)
           for f in "${FILES[@]}"; do
