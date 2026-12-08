@@ -1379,7 +1379,15 @@ diff -ruN a/fs/read_write.c b/fs/read_write.c
 diff -ruN a/fs/readdir.c b/fs/readdir.c
 --- a/fs/readdir.c
 +++ b/fs/readdir.c
-@@ -22,6 +22,10 @@
+@@ -18,10 +18,18 @@
+ #include <linux/dirent.h>
+ #include <linux/security.h>
+ #include <linux/syscalls.h>
++#ifdef CONFIG_KSU_SUSFS_SUS_PATH
++extern __attribute__((hot)) bool susfs_is_inode_sus_path(struct inode *inode);
++#endif
++
+ #include <linux/unistd.h>
  #include <linux/compat.h>
  #include <linux/uaccess.h>
  
@@ -1390,7 +1398,7 @@ diff -ruN a/fs/readdir.c b/fs/readdir.c
  #include <asm/unaligned.h>
  
  /*
-@@ -138,6 +142,9 @@
+@@ -138,6 +146,9 @@
  	struct dir_context ctx;
  	struct old_linux_dirent __user * dirent;
  	int result;
@@ -1400,7 +1408,7 @@ diff -ruN a/fs/readdir.c b/fs/readdir.c
  };
  
  static int fillonedir(struct dir_context *ctx, const char *name, int namlen,
-@@ -154,6 +161,18 @@
+@@ -154,6 +165,18 @@
  	if (buf->result < 0)
  		return buf->result;
  	d_ino = ino;
@@ -1419,7 +1427,7 @@ diff -ruN a/fs/readdir.c b/fs/readdir.c
  	if (sizeof(d_ino) < sizeof(ino) && d_ino != ino) {
  		buf->result = -EOVERFLOW;
  		return -EOVERFLOW;
-@@ -189,6 +208,9 @@
+@@ -189,6 +212,9 @@
  	if (!f.file)
  		return -EBADF;
  
@@ -1429,7 +1437,7 @@ diff -ruN a/fs/readdir.c b/fs/readdir.c
  	error = iterate_dir(f.file, &buf.ctx);
  	if (buf.result)
  		error = buf.result;
-@@ -216,6 +238,9 @@
+@@ -216,6 +242,9 @@
  	int prev_reclen;
  	int count;
  	int error;
@@ -1439,7 +1447,7 @@ diff -ruN a/fs/readdir.c b/fs/readdir.c
  };
  
  static int filldir(struct dir_context *ctx, const char *name, int namlen,
-@@ -236,6 +261,18 @@
+@@ -236,6 +265,18 @@
  	if (reclen > buf->count)
  		return -EINVAL;
  	d_ino = ino;
@@ -1458,7 +1466,7 @@ diff -ruN a/fs/readdir.c b/fs/readdir.c
  	if (sizeof(d_ino) < sizeof(ino) && d_ino != ino) {
  		buf->error = -EOVERFLOW;
  		return -EOVERFLOW;
-@@ -285,6 +322,9 @@
+@@ -285,6 +326,9 @@
  	if (!f.file)
  		return -EBADF;
  
@@ -1468,7 +1476,7 @@ diff -ruN a/fs/readdir.c b/fs/readdir.c
  	error = iterate_dir(f.file, &buf.ctx);
  	if (error >= 0)
  		error = buf.error;
-@@ -307,6 +347,9 @@
+@@ -307,6 +351,9 @@
  	int prev_reclen;
  	int count;
  	int error;
@@ -1478,7 +1486,7 @@ diff -ruN a/fs/readdir.c b/fs/readdir.c
  };
  
  static int filldir64(struct dir_context *ctx, const char *name, int namlen,
-@@ -371,6 +414,9 @@
+@@ -371,6 +418,9 @@
  	if (!f.file)
  		return -EBADF;
  
@@ -1488,7 +1496,17 @@ diff -ruN a/fs/readdir.c b/fs/readdir.c
  	error = iterate_dir(f.file, &buf.ctx);
  	if (error >= 0)
  		error = buf.error;
-@@ -424,6 +470,18 @@
+@@ -407,6 +457,9 @@
+ 	struct dir_context ctx;
+ 	struct compat_old_linux_dirent __user *dirent;
+ 	int result;
++#ifdef CONFIG_KSU_SUSFS_SUS_PATH
++	struct super_block *sb;
++#endif
+ };
+ 
+ static int compat_fillonedir(struct dir_context *ctx, const char *name,
+@@ -424,6 +477,18 @@
  	if (buf->result < 0)
  		return buf->result;
  	d_ino = ino;
@@ -1507,7 +1525,7 @@ diff -ruN a/fs/readdir.c b/fs/readdir.c
  	if (sizeof(d_ino) < sizeof(ino) && d_ino != ino) {
  		buf->result = -EOVERFLOW;
  		return -EOVERFLOW;
-@@ -459,6 +517,9 @@
+@@ -459,6 +524,9 @@
  	if (!f.file)
  		return -EBADF;
  
@@ -1517,7 +1535,7 @@ diff -ruN a/fs/readdir.c b/fs/readdir.c
  	error = iterate_dir(f.file, &buf.ctx);
  	if (buf.result)
  		error = buf.result;
-@@ -480,6 +541,9 @@
+@@ -480,6 +548,9 @@
  	struct compat_linux_dirent __user *previous;
  	int count;
  	int error;
@@ -1527,7 +1545,7 @@ diff -ruN a/fs/readdir.c b/fs/readdir.c
  };
  
  static int compat_filldir(struct dir_context *ctx, const char *name, int namlen,
-@@ -496,6 +560,18 @@
+@@ -496,6 +567,18 @@
  	if (reclen > buf->count)
  		return -EINVAL;
  	d_ino = ino;
@@ -1546,7 +1564,7 @@ diff -ruN a/fs/readdir.c b/fs/readdir.c
  	if (sizeof(d_ino) < sizeof(ino) && d_ino != ino) {
  		buf->error = -EOVERFLOW;
  		return -EOVERFLOW;
-@@ -547,6 +623,9 @@
+@@ -547,6 +630,9 @@
  	if (!f.file)
  		return -EBADF;
  
