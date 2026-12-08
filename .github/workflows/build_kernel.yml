@@ -1,0 +1,211 @@
+name: Build Kernel 5.4.302 (SukiSU Nova v3 + SUSFS 2.4.0)
+
+on:
+  workflow_dispatch:
+    inputs:
+      kernel_repo:
+        description: 内核源码仓库地址（建议用你自己的 fork）
+        required: true
+        default: https://android.googlesource.com/kernel/common
+      kernel_branch:
+        description: 分支或 tag
+        required: true
+        default: android11-5.4
+      defconfig:
+        description: defconfig 文件名（arch/arm64/configs 下）
+        required: true
+        default: gki_defconfig
+      clang_prebuilt_tag:
+        description: AOSP clang 预编译 tag
+        required: true
+        default: android-11.0.0_r48
+      clang_dirname:
+        description: clang 目录名
+        required: true
+        default: clang-r383902
+      build_target:
+        description: 编译目标
+        required: true
+        default: Image.gz-dtb
+      repack_boot:
+        description: 是否用 repo 内 boot/boot.img 重打包 new-boot.img
+        type: boolean
+        required: false
+        default: true
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 350
+    env:
+      CCACHE_DIR: ${{ github.workspace }}/.ccache
+      CCACHE_MAXSIZE: 6G
+
+    steps:
+      - name: Checkout build repo
+        uses: actions/checkout@v4
+
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /opt/hostedtoolcache/CodeQL \
+                      /usr/local/lib/android/sdk/ndk /usr/local/share/boost || true
+          sudo apt-get clean
+          df -h /
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y bc bison flex libssl-dev libelf-dev zip unzip rsync \
+            device-tree-compiler lz4 cpio python3 perl ccache \
+            gcc-aarch64-linux-gnu gcc-arm-linux-gnueabi
+
+      - name: Fetch AOSP clang (sparse)
+        run: |
+          set -e
+          git clone --depth 1 --filter=blob:none --sparse \
+            -b "${{ inputs.clang_prebuilt_tag }}" \
+            https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86 clang
+          cd clang
+          git sparse-checkout set "${{ inputs.clang_dirname }}"
+          echo "CLANG_BIN=$PWD/${{ inputs.clang_dirname }}/bin" >> "$GITHUB_ENV"
+          "$PWD/${{ inputs.clang_dirname }}/bin/clang" --version
+
+      - name: Fetch kernel source
+        run: |
+          set -e
+          git clone --depth 1 --single-branch -b "${{ inputs.kernel_branch }}" \
+            "${{ inputs.kernel_repo }}" kernel
+          cd kernel
+          git rev-parse --short HEAD > ../kernel_commit.txt
+          head -5 Makefile
+
+      - name: Apply SUSFS 2.4.0 port + integrate SukiSU Nova builtin-new
+        run: |
+          set -e
+          cd kernel
+          P="$GITHUB_WORKSPACE/susfs_2.4.0_5.4.302_port.patch"
+          if git apply --check "$P" 2>/dev/null; then
+            git apply --whitespace=nowarn "$P"
+          else
+            echo "git apply precheck failed, fallback to patch --fuzz=2"
+            patch -p1 --fuzz=2 --forward --no-backup-if-mismatch < "$P" || true
+          fi
+          REJ=$(find . -name '*.rej' | head -20)
+          if [ -n "$REJ" ]; then
+            echo "conflicts:"; echo "$REJ"; exit 1
+          fi
+          echo "SUSFS patch applied"
+          git clone --depth 1 -b builtin-new https://github.com/SukiSU-Nova/SukiSU-Nova.git KernelSU
+          ln -sfn "$(realpath --relative-to=drivers KernelSU/kernel)" drivers/kernelsu
+          grep -q "kernelsu" drivers/Makefile || printf '\nobj-$(CONFIG_KSU) += kernelsu/\n' >> drivers/Makefile
+          grep -q 'drivers/kernelsu/Kconfig' drivers/Kconfig || \
+            sed -i '/^endmenu/i source "drivers/kernelsu/Kconfig"' drivers/Kconfig
+          grep -n "config KSU_SUSFS$" KernelSU/kernel/Kconfig
+
+      - name: Apply defconfig and verify
+        run: |
+          set -e
+          cd kernel
+          DFC=arch/arm64/configs/${{ inputs.defconfig }}
+          cat >> "$DFC" <<'CFG'
+          CONFIG_KSU=y
+          CONFIG_KSU_MANUAL_SU=y
+          CONFIG_KSU_SUSFS=y
+          CONFIG_KSU_SUSFS_INLINE_HOOK=y
+          CONFIG_KSU_SUSFS_SUS_PATH=y
+          CONFIG_KSU_SUSFS_SUS_MOUNT=y
+          CONFIG_KSU_SUSFS_SUS_KSTAT=y
+          CONFIG_KSU_SUSFS_SPOOF_UNAME=y
+          CONFIG_KSU_SUSFS_ENABLE_LOG=y
+          CONFIG_KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS=y
+          CONFIG_KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG=y
+          CONFIG_KSU_SUSFS_OPEN_REDIRECT=y
+          CONFIG_KSU_SUSFS_SUS_MAP=y
+          CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER=y
+          CONFIG_KSU_LSM_SECURITY_HOOKS=y
+          CONFIG_KALLSYMS=y
+          CONFIG_KALLSYMS_ALL=y
+          CONFIG_EXT4_FS=y
+          CFG
+          sed -i 's/^[[:space:]]*//' "$DFC"
+          sed -i '/CONFIG_KSU_TAMPER_SYSCALL_TABLE/d;/CONFIG_KSU_HACK_ARM64_BRANCH_LINK/d' "$DFC"
+          make O=out ARCH=arm64 "${{ inputs.defconfig }}"
+          grep -E "^CONFIG_KSU=|^CONFIG_KSU_SUSFS=" out/.config
+          for k in CONFIG_KSU_SUSFS CONFIG_KSU_SUSFS_SUS_PATH CONFIG_KSU_SUSFS_SUS_MOUNT \
+                   CONFIG_KSU_SUSFS_SUS_KSTAT CONFIG_KSU_SUSFS_SUS_MAP CONFIG_KSU_SUSFS_OPEN_REDIRECT; do
+            grep -q "^$k=y" out/.config || { echo "missing $k"; exit 1; }
+          done
+          echo "config OK"
+
+      - name: ccache restore
+        uses: actions/cache/restore@v4
+        with:
+          path: .ccache
+          key: ccache-${{ inputs.defconfig }}-${{ github.run_id }}
+          restore-keys: |
+            ccache-${{ inputs.defconfig }}-
+
+      - name: Build kernel
+        run: |
+          set -e
+          cd kernel
+          export PATH="$CLANG_BIN:$PATH"
+          make -j"$(nproc)" O=out ARCH=arm64 \
+            CC="ccache clang" \
+            CLANG_TRIPLE=aarch64-linux-gnu- \
+            CROSS_COMPILE=aarch64-linux-gnu- \
+            CROSS_COMPILE_ARM32=arm-linux-gnueabi- \
+            LD=ld.lld AR=llvm-ar NM=llvm-nm \
+            OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump STRIP=llvm-strip \
+            "${{ inputs.build_target }}" 2>&1 | tee ../build.log
+          echo "---- artifacts ----"
+          ls -l out/arch/arm64/boot/ || true
+
+      - name: ccache save
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: .ccache
+          key: ccache-${{ inputs.defconfig }}-${{ github.run_id }}
+
+      - name: Collect artifacts
+        run: |
+          set -e
+          mkdir -p artifacts
+          for f in Image Image.gz Image.gz-dtb dtbo.img; do
+            cp "kernel/out/arch/arm64/boot/$f" "artifacts/$f" 2>/dev/null || true
+          done
+          cp kernel/out/.config artifacts/kernel.config 2>/dev/null || true
+          cp build.log artifacts/build.log 2>/dev/null || true
+          cp kernel_commit.txt artifacts/ 2>/dev/null || true
+          ls -lh artifacts
+          if [ -f artifacts/Image ]; then
+            strings artifacts/Image | grep -m1 "SUSFS_VERSION" || echo "WARN: no SUSFS_VERSION string"
+          fi
+
+      - name: Repack boot.img (optional)
+        if: ${{ inputs.repack_boot && hashFiles('boot/boot.img') != '' }}
+        run: |
+          set -e
+          git clone --depth 1 https://android.googlesource.com/platform/system/tools/mkbootimg
+          mkdir -p boot_out
+          python3 mkbootimg/unpack_bootimg.py --boot_img boot/boot.img --out boot_out
+          cat boot_out/bootimg.json || true
+          K="artifacts/Image"
+          [ -f "$K" ] || K="artifacts/Image.gz"
+          python3 repack.py --boot-out boot_out --kernel "$K" --output artifacts/new-boot.img
+          ls -lh artifacts/new-boot.img
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: kernel-${{ inputs.defconfig }}-${{ github.run_number }}
+          path: artifacts/
+          retention-days: 30
+
+      - name: Create release
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: artifacts/*
+          token: ${{ secrets.GITHUB_TOKEN }}
