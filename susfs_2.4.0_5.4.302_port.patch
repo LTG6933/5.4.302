@@ -4642,7 +4642,7 @@ diff -ruN a/include/linux/susfs.h b/include/linux/susfs.h
 diff -ruN a/include/linux/susfs_def.h b/include/linux/susfs_def.h
 --- a/include/linux/susfs_def.h
 +++ b/include/linux/susfs_def.h
-@@ -0,0 +1,172 @@
+@@ -0,0 +1,174 @@
 +#ifndef KSU_SUSFS_DEF_H
 +#define KSU_SUSFS_DEF_H
 +
@@ -4650,6 +4650,8 @@ diff -ruN a/include/linux/susfs_def.h b/include/linux/susfs_def.h
 +#include <linux/bitops.h>
 +#include <linux/bitmap.h>
 +#include <linux/string.h>
++#include <linux/cred.h>
++#include <linux/sched.h>
 +
 +/********/
 +/* ENUM */
