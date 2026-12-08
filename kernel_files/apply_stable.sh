@@ -71,24 +71,43 @@ for v in $(seq $((START + 1)) "$TARGET"); do
     if [ "$nsplit" -gt 0 ]; then
         ok=0
         skip=0
+        skipped_names=""
         for f in "$WORK/s$v"/*.patch; do
             [ -f "$f" ] || continue
-            if patch -p1 --forward --fuzz=3 --dry-run -s < "$f" >/dev/null 2>&1; then
-                if patch -p1 --forward --fuzz=3 -s --no-backup-if-mismatch < "$f" >/dev/null 2>&1; then
-                    ok=$((ok + 1))
-                else
+            tgt=$(head -1 "$f" | sed -E 's|^diff --git a/([^ ]+) .*|\1|')
+            case "$tgt" in
+                *Kconfig*|Kconfig*)
                     skip=$((skip + 1))
+                    skipped_names="$skipped_names $tgt"
+                    continue
+                    ;;
+            esac
+            applied=0
+            for fz in 0 1; do
+                if patch -p1 --forward --fuzz=$fz --dry-run -s < "$f" >/dev/null 2>&1; then
+                    if patch -p1 --forward --fuzz=$fz -s --no-backup-if-mismatch < "$f" >/dev/null 2>&1; then
+                        applied=1
+                    fi
+                    break
                 fi
+            done
+            if [ "$applied" -eq 1 ]; then
+                ok=$((ok + 1))
             else
                 skip=$((skip + 1))
+                skipped_names="$skipped_names $tgt"
             fi
         done
         echo "  拆分 $nsplit 个，应用 $ok 个，跳过 $skip 个"
+        if [ -n "${skipped_names:-}" ]; then
+            echo "  跳过的文件:$skipped_names" | tr ' ' '\n' | head -22 | tr '\n' ' '
+            echo ""
+        fi
         total_ok=$((total_ok + ok))
         total_skip=$((total_skip + skip))
     else
-        if patch -p1 --forward --fuzz=3 --dry-run -s < "$WORK/patch-$v.patch" >/dev/null 2>&1; then
-            patch -p1 --forward --fuzz=3 -s --no-backup-if-mismatch < "$WORK/patch-$v.patch" >/dev/null 2>&1
+        if patch -p1 --forward --fuzz=1 --dry-run -s < "$WORK/patch-$v.patch" >/dev/null 2>&1; then
+            patch -p1 --forward --fuzz=1 -s --no-backup-if-mismatch < "$WORK/patch-$v.patch" >/dev/null 2>&1
             echo "  整体应用成功"
             total_ok=$((total_ok + 1))
         else
