@@ -110,13 +110,18 @@ jobs:
           cp "$KF/include/linux/susfs_def.h" include/linux/susfs_def.h
           grep -m1 SUSFS_VERSION include/linux/susfs.h
           echo "  -- 覆盖只用 SUSFS 逻辑的文件 --"
-          for f in fs/notify/fdinfo.c fs/proc/fd.c fs/stat.c fs/statfs.c fs/proc/task_mmu.c; do
+          for f in fs/notify/fdinfo.c fs/proc/fd.c fs/stat.c fs/statfs.c; do
             if [ -f "$KF/$f" ]; then
               mkdir -p "$(dirname "$f")"
               cp "$KF/$f" "$f"
               echo "  覆盖 $f ($(grep -c susfs "$f") 处 susfs)"
             fi
           done
+          echo "=== 1b) task_mmu.c 局部替换（树内已 backport mmap_lock，整份覆盖会炸）==="
+          if [ -f "$KF/fix_task_mmu.py" ]; then
+            python3 "$KF/fix_task_mmu.py" fs/proc/task_mmu.c || exit 1
+            grep -n "susfs_is_inode_sus_kstat\|susfs_sus_kstat_spoof_show_map_vma" fs/proc/task_mmu.c | head -4
+          fi
           echo "=== 2) 清理 1.5.x 的 susfs_task_state 引用 ==="
           mapfile -t FILES < <(grep -rl "susfs_task_state" --include='*.c' --include='*.h' . 2>/dev/null || true)
           for f in "${FILES[@]}"; do
