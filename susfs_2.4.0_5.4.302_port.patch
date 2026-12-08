@@ -1093,7 +1093,7 @@ diff -ruN a/fs/proc/task_mmu.c b/fs/proc/task_mmu.c
 +#ifdef CONFIG_KSU_SUSFS_SUS_MAP
 +	if (vma->vm_file) {
 +		if (SUSFS_IS_INODE_SUS_MAP(file_inode(vma->vm_file)))
-+			return 0;
++			return;
 +	}
 +#endif // #ifdef CONFIG_KSU_SUSFS_SUS_MAP
 +
@@ -1122,14 +1122,17 @@ diff -ruN a/fs/proc/task_mmu.c b/fs/proc/task_mmu.c
  
  		pm.pos = 0;
  		end = (start_vaddr + PAGEMAP_WALK_SIZE) & PAGEMAP_WALK_MASK;
-@@ -1684,6 +1737,11 @@
+@@ -1684,6 +1737,14 @@
  		ret = down_read_killable(&mm->mmap_sem);
  		if (ret)
  			goto out_free;
 +#ifdef CONFIG_KSU_SUSFS_SUS_MAP
-+		vma = vma_lookup(mm, start_vaddr);
-+		if (vma && vma->vm_file && SUSFS_IS_INODE_SUS_MAP(file_inode(vma->vm_file)))
-+			goto bypass_orig_flow;
++		vma = find_vma(mm, start_vaddr);
++		if (vma && vma->vm_file && SUSFS_IS_INODE_SUS_MAP(file_inode(vma->vm_file))) {
++			up_read(&mm->mmap_sem);
++			start_vaddr = end;
++			continue;
++		}
 +#endif // #ifdef CONFIG_KSU_SUSFS_SUS_MAP
  		ret = walk_page_range(mm, start_vaddr, end, &pagemap_ops, &pm);
  		up_read(&mm->mmap_sem);
@@ -5010,37 +5013,34 @@ diff -ruN a/security/selinux/avc.c b/security/selinux/avc.c
  struct avc_entry {
  	u32			ssid;
  	u32			tsid;
-@@ -718,8 +724,30 @@
+@@ -718,11 +724,22 @@
  
  	rc = security_sid_to_context(sad->state, sad->tsid, &scontext,
  				     &scontext_len);
-+
-+	rc = security_sid_to_context(sad->state, sad->tsid, &tcontext,
-+				     &tcontext_len);
+-	if (rc)
+-		audit_log_format(ab, " tsid=%d", sad->tsid);
+-	else {
+-		audit_log_format(ab, " tcontext=%s", scontext);
+-		kfree(scontext);
 +#ifdef CONFIG_KSU_SUSFS
-+	if (static_branch_likely(&susfs_is_avc_log_spoofing_enabled)) {
-+		if (unlikely(sad->tsid == susfs_ksu_sid)) {
-+			if (rc)
-+				audit_log_format(ab, " tsid=%d", susfs_priv_app_sid);
-+			else
-+				audit_log_format(ab, " tcontext=%s", "u:r:priv_app:s0:c512,c768");
-+			goto bypass_orig_flow;
++	if (static_branch_likely(&susfs_is_avc_log_spoofing_enabled) &&
++	    unlikely(sad->tsid == susfs_ksu_sid)) {
++		if (!rc)
++			kfree(scontext);
++		audit_log_format(ab, " tcontext=%s",
++				 "u:r:priv_app:s0:c512,c768");
++	} else
++#endif
++	{
++		if (rc)
++			audit_log_format(ab, " tsid=%d", sad->tsid);
++		else {
++			audit_log_format(ab, " tcontext=%s", scontext);
++			kfree(scontext);
 +		}
-+	}
-+#endif
- 	if (rc)
- 		audit_log_format(ab, " tsid=%d", sad->tsid);
-+	else
-+		audit_log_format(ab, " tcontext=%s", tcontext);
-+#ifdef CONFIG_KSU_SUSFS
-+bypass_orig_flow:
-+#endif
-+	tclass = secclass_map[sad->tclass-1].name;
-+	audit_log_format(ab, " tclass=%s", tclass);
-+
- 	else {
- 		audit_log_format(ab, " tcontext=%s", scontext);
- 		kfree(scontext);
+ 	}
+ 
+ 	audit_log_format(ab, " tclass=%s", secclass_map[sad->tclass-1].name);
 diff -ruN a/security/selinux/hooks.c b/security/selinux/hooks.c
 --- a/security/selinux/hooks.c
 +++ b/security/selinux/hooks.c
