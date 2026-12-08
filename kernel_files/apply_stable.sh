@@ -27,9 +27,10 @@ START="${START:-0}"
 
 echo "=== stable 升级: 5.4.${START} → 5.4.${TARGET} ==="
 
+SKIP_APPLY=0
 if [ "$TARGET" -le "$START" ] 2>/dev/null; then
-    echo "目标不高于当前版本，跳过"
-    exit 0
+    echo "目标不高于当前版本，跳过补丁应用（仍执行一致性修复与版本号校正）"
+    SKIP_APPLY=1
 fi
 
 WORK=$(mktemp -d) || exit 1
@@ -53,6 +54,7 @@ split_by_file() {
 }
 
 for v in $(seq $((START + 1)) "$TARGET"); do
+    [ "$SKIP_APPLY" -eq 1 ] && break
     prev=$((v - 1))
     url="https://cdn.kernel.org/pub/linux/kernel/v5.x/incr/patch-5.4.${prev}-${v}.xz"
     if ! curl -fsSL --max-time 90 -o "$WORK/p.xz" "$url"; then
@@ -117,23 +119,11 @@ for v in $(seq $((START + 1)) "$TARGET"); do
     fi
 done
 
-echo "=== 补丁后一致性修复 ==="
-# sched.h 的声明与 fair.c 的定义可能一个改了、一个跳过，导致 implicit declaration
-if [ -f kernel/sched/fair.c ]; then
-    if grep -q "newidle_balance" kernel/sched/fair.c 2>/dev/null && \
-       ! grep -q "sched_balance_newidle" kernel/sched/fair.c 2>/dev/null && \
-       ! grep -q "extern int newidle_balance" kernel/sched/fair.c 2>/dev/null; then
-        awk 'BEGIN{d=0}
-             (!d && /^#include "sched\.h"/) {
-                 print;
-                 print "";
-                 print "extern int newidle_balance(struct rq *this_rq, struct rq_flags *rf);";
-                 d=1; next
-             }
-             {print}' kernel/sched/fair.c > kernel/sched/fair.c.new \
-            && mv kernel/sched/fair.c.new kernel/sched/fair.c \
-            && echo "  fair.c: 补回 newidle_balance 前置声明"
-    fi
+FIXER="$(dirname "$0")/post_stable_fix.py"
+if [ -f "$FIXER" ]; then
+    python3 "$FIXER" "$PWD"
+else
+    echo "=== 补丁后一致性修复（脚本缺失，跳过）==="
 fi
 
 echo "=== 修正 Makefile 版本号 ==="
