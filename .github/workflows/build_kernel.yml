@@ -282,6 +282,26 @@ jobs:
               mkv olddefconfig 2>&1 | tail -2
             fi
           fi
+          if grep -q "^CONFIG_DEBUG_INFO_BTF=y" out/.config; then
+            BTFIDS_BIN=""
+            if [ -f tools/bpf/resolve_btfids/Makefile ]; then
+              echo "构建 resolve_btfids..."
+              if make -C tools/bpf/resolve_btfids OUTPUT="$PWD/out/tools/bpf/resolve_btfids" -j"$(nproc)" >/dev/null 2>&1; then
+                if [ -x "$PWD/out/tools/bpf/resolve_btfids/resolve_btfids" ]; then
+                  BTFIDS_BIN="$PWD/out/tools/bpf/resolve_btfids/resolve_btfids"
+                fi
+              fi
+            fi
+            if [ -z "$BTFIDS_BIN" ]; then
+              echo "resolve_btfids 不可用，关闭 CONFIG_DEBUG_INFO_BTF"
+              scripts/config --file out/.config -d DEBUG_INFO_BTF
+              mkv olddefconfig 2>&1 | tail -2
+            else
+              echo "RESOLVE_BTFIDS=$BTFIDS_BIN" >> "$GITHUB_ENV"
+              export RESOLVE_BTFIDS="$BTFIDS_BIN"
+              echo "resolve_btfids: $BTFIDS_BIN"
+            fi
+          fi
           if ! mkv "$TARGET" 2>&1 | tee ../build.log; then
             if [ "$TARGET" != "Image" ]; then
               echo "=== target $TARGET 失败，自动回退 Image ==="
