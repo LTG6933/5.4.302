@@ -98,32 +98,43 @@ jobs:
             echo "使用树内自带 clang-r383902b1"
           fi
 
-      - name: Apply SUSFS 2.4.0 port + integrate SukiSU Nova builtin-new
+      - name: Apply SUSFS 2.4.0 (odin overlay)
         if: ${{ inputs.apply_susfs }}
         run: |
           set -e
           cd kernel
-          P="$GITHUB_WORKSPACE/susfs_2.4.0_5.4.302_port.patch"
-          echo "=== patch self-check ==="
-          echo "sha256 : $(sha256sum "$P" | cut -c1-12)"
-          echo "lines  : $(wc -l < "$P")"
-          echo "bytes  : $(stat -c%s "$P")"
-          head -3 "$P"
-          grep -c '^+.*find_vma(mm, start_vaddr)' "$P" || true
-          if ! patch -p1 --batch --forward --no-backup-if-mismatch < "$P"; then
-            echo "patch failed, rej files:"
-            find . -name '*.rej' | head -20
-            exit 1
+          KF="$GITHUB_WORKSPACE/kernel_files"
+          echo "=== 1) 覆盖 SUSFS 2.4.0 核心文件 ==="
+          cp "$KF/fs/susfs.c" fs/susfs.c
+          cp "$KF/include/linux/susfs.h" include/linux/susfs.h
+          cp "$KF/include/linux/susfs_def.h" include/linux/susfs_def.h
+          grep -m1 SUSFS_VERSION include/linux/susfs.h
+          echo "=== 2) 清理 1.5.x 的 susfs_task_state 引用 ==="
+          mapfile -t FILES < <(grep -rl "susfs_task_state" --include='*.c' --include='*.h' . 2>/dev/null || true)
+          for f in "${FILES[@]}"; do
+            echo "  $f"
+            sed -i 's/current->susfs_task_state[[:space:]]*&[[:space:]]*TASK_STRUCT_NON_ROOT_USER_APP_PROC/susfs_is_current_app_uid()/g' "$f"
+            sed -i 's/current->susfs_task_state[[:space:]]*&[[:space:]]*TASK_STRUCT_ROOT_USER_APP_PROC/0/g' "$f"
+          done
+          LEFTOVER=$(grep -rn "susfs_task_state" --include='*.c' --include='*.h' . 2>/dev/null | head -10 || true)
+          if [ -n "$LEFTOVER" ]; then echo "剩余引用:"; echo "$LEFTOVER"; fi
+          echo "=== 3) 补 SUSFS Kconfig ==="
+          if ! grep -q "^config KSU_SUSFS$" drivers/kernelsu/Kconfig; then
+            cat "$KF/susfs_kconfig.txt" >> drivers/kernelsu/Kconfig
+            echo "  已追加 SUSFS Kconfig"
           fi
-          REJ=$(find . -name '*.rej' | head -20)
-          if [ -n "$REJ" ]; then echo "conflicts:"; echo "$REJ"; exit 1; fi
-          echo "SUSFS patch applied"
-          git clone --depth 1 -b builtin-new https://github.com/SukiSU-Nova/SukiSU-Nova.git KernelSU
-          ln -sfn "$(realpath --relative-to=drivers KernelSU/kernel)" drivers/kernelsu
-          grep -q "kernelsu" drivers/Makefile || printf '\nobj-$(CONFIG_KSU) += kernelsu/\n' >> drivers/Makefile
-          grep -q 'drivers/kernelsu/Kconfig' drivers/Kconfig || \
-            sed -i '/^endmenu/i source "drivers/kernelsu/Kconfig"' drivers/Kconfig
-          grep -n "config KSU_SUSFS$" KernelSU/kernel/Kconfig
+          grep -c "^config KSU_SUSFS" drivers/kernelsu/Kconfig
+          echo "=== 4) fs/Makefile ==="
+          grep -q "susfs.o" fs/Makefile || printf '\nobj-$(CONFIG_KSU_SUSFS) += susfs.o\n' >> fs/Makefile
+          grep -n "susfs" fs/Makefile
+          echo "=== 5) defconfig 开启 SUSFS ==="
+          DFC="arch/arm64/configs/${{ inputs.defconfig }}"
+          if [ -f "$DFC" ]; then
+            sed -i '/CONFIG_KSU_SUSFS/d' "$DFC"
+            OPTS="CONFIG_KSU=y CONFIG_KSU_MANUAL_SU=y CONFIG_KSU_SUSFS=y CONFIG_KSU_SUSFS_SUS_PATH=y CONFIG_KSU_SUSFS_SUS_MOUNT=y CONFIG_KSU_SUSFS_SUS_KSTAT=y CONFIG_KSU_SUSFS_SPOOF_UNAME=y CONFIG_KSU_SUSFS_ENABLE_LOG=y CONFIG_KSU_SUSFS_OPEN_REDIRECT=y CONFIG_KSU_SUSFS_SUS_MAP=y CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER=y"
+            for opt in $OPTS; do echo "$opt" >> "$DFC"; done
+            echo "  defconfig 已追加 SUSFS 项"
+          fi
 
       - name: Apply defconfig and verify
         if: ${{ inputs.apply_defconfig }}
