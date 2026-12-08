@@ -207,6 +207,15 @@ jobs:
               OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump STRIP=llvm-strip \
               "$1"
           }
+          if [ ! -f out/.config ]; then
+            echo "=== out/.config 缺失，先执行 defconfig: ${{ inputs.defconfig }} ==="
+            mkv "${{ inputs.defconfig }}" 2>&1 | tail -5
+            if [ ! -f out/.config ]; then
+              echo "defconfig 生成失败：arch/arm64/configs/${{ inputs.defconfig }} 不存在？"
+              ls arch/arm64/configs/ | head -20
+              exit 1
+            fi
+          fi
           if ! mkv "$TARGET" 2>&1 | tee ../build.log; then
             if [ "$TARGET" != "Image" ]; then
               echo "=== target $TARGET 失败，自动回退 Image ==="
