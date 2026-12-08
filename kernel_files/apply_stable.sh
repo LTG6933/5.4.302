@@ -117,6 +117,25 @@ for v in $(seq $((START + 1)) "$TARGET"); do
     fi
 done
 
+echo "=== 补丁后一致性修复 ==="
+# sched.h 的声明与 fair.c 的定义可能一个改了、一个跳过，导致 implicit declaration
+if [ -f kernel/sched/fair.c ]; then
+    if grep -q "newidle_balance" kernel/sched/fair.c 2>/dev/null && \
+       ! grep -q "sched_balance_newidle" kernel/sched/fair.c 2>/dev/null && \
+       ! grep -q "extern int newidle_balance" kernel/sched/fair.c 2>/dev/null; then
+        awk 'BEGIN{d=0}
+             (!d && /^#include "sched\.h"/) {
+                 print;
+                 print "";
+                 print "extern int newidle_balance(struct rq *this_rq, struct rq_flags *rf);";
+                 d=1; next
+             }
+             {print}' kernel/sched/fair.c > kernel/sched/fair.c.new \
+            && mv kernel/sched/fair.c.new kernel/sched/fair.c \
+            && echo "  fair.c: 补回 newidle_balance 前置声明"
+    fi
+fi
+
 echo "=== 修正 Makefile 版本号 ==="
 if grep -q '^SUBLEVEL = ' Makefile; then
     sed -i "s/^SUBLEVEL = .*/SUBLEVEL = ${TARGET}/" Makefile
