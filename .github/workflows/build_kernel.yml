@@ -246,6 +246,50 @@ jobs:
           fi
           # 新版 Nova 面向 5.10+，把 5.8+ 才有的 <linux/pgtable.h> 换成条件编译
           python3 "$KF/fix_nova_54.py" . || exit 1
+          # fsnotify 适配内联（不依赖 kernel_files 里的脚本版本）：
+          # 5.4 的 struct fsnotify_ops 没有 handle_inode_event 字段（5.9 才有），
+          # 老回调 handle_event 多一个 iter_info、少一个 mark，只能包一层转调。
+          python3 - <<'KSUFS'
+          import io, os
+          p = 'drivers/kernelsu/manager/pkg_observer.c'
+          WRAP = """
+          /* KSU_54_SHIM: fsnotify inode_event 回退 */
+          #if LINUX_VERSION_CODE < 329728
+          static int ksu_fsnotify_inode_event_54(struct fsnotify_group *group,
+          				       struct inode *inode, u32 mask,
+          				       const void *data, int data_type,
+          				       const struct qstr *file_name, u32 cookie,
+          				       struct fsnotify_iter_info *iter_info)
+          {
+          	struct fsnotify_mark *mark = NULL;
+
+          	if (iter_info)
+          		mark = iter_info->marks[FSNOTIFY_ITER_TYPE_INODE];
+          	return ksu_handle_inode_event(mark, mask, inode, NULL, file_name, cookie);
+          }
+          #endif
+          """
+          OLD = '\t.handle_inode_event = ksu_handle_inode_event,'
+          NEW = ('\t#if LINUX_VERSION_CODE >= 329728\n'
+                 '\t.handle_inode_event = ksu_handle_inode_event,\n'
+                 '\t#else\n'
+                 '\t.handle_event = ksu_fsnotify_inode_event_54,\n'
+                 '\t#endif')
+          if not os.path.exists(p):
+              print('  WARN: 没找到 %s' % p)
+          else:
+              s2 = io.open(p, encoding='utf-8', errors='surrogateescape').read()
+              orig = s2
+              if '.handle_event = ksu_fsnotify_inode_event_54,' not in s2 and OLD in s2:
+                  s2 = s2.replace(OLD, NEW, 1)
+              if 'ksu_fsnotify_inode_event_54' in s2 and 'KSU_54_SHIM: fsnotify inode_event 回退' not in s2:
+                  s2 = s2.rstrip('\n') + '\n' + WRAP + '\n'
+              if s2 != orig:
+                  io.open(p, 'w', encoding='utf-8', errors='surrogateescape').write(s2)
+                  print('  pkg_observer.c: fsnotify 已适配（5.4 走 handle_event 包装）')
+              else:
+                  print('  pkg_observer.c: 已是适配状态，跳过')
+          KSUFS
           # 版本戳可核对性：把上游 commit 总数和预期版本号打进日志，
           # 免得 API 被限流时 RELEASE_COMMITS 为空、KSU_VERSION 静默退化成 30997
           API_CT=$(curl -fsSk --max-time 30 -D - -o /dev/null \
