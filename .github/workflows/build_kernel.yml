@@ -246,6 +246,16 @@ jobs:
           fi
           # 新版 Nova 面向 5.10+，把 5.8+ 才有的 <linux/pgtable.h> 换成条件编译
           python3 "$KF/fix_nova_54.py" . || exit 1
+          # 版本戳可核对性：把上游 commit 总数和预期版本号打进日志，
+          # 免得 API 被限流时 RELEASE_COMMITS 为空、KSU_VERSION 静默退化成 30997
+          API_CT=$(curl -fsSk --max-time 30 -D - -o /dev/null \
+            "https://git.zako.shirkneko.top:20004/api/v1/repos/shirkneko/SukiSU/commits?sha=main&limit=1" \
+            2>/dev/null | tr -d '\r' | sed -n 's/^[Xx]-[Tt]otal-[Cc]ount:[[:space:]]*\([0-9]*\).*/\1/p')
+          if [ -n "$API_CT" ]; then
+            echo "  上游 commit 总数: $API_CT  →  预期 KSU_VERSION = $((30000 + API_CT + 996))"
+          else
+            echo "  WARN: 拿不到 X-Total-Count，KSU_VERSION 会退化成 30997（浅克隆 git count=1）"
+          fi
           # 版本戳：让 Kbuild 里的 KSU_VERSION 走它自己的算法
           # (30000 + RELEASE_COMMITS + 996)，只把 KSU_SRC 和 FULL 版本修正到 Nova 自己
           if [ -f drivers/kernelsu/Kbuild ]; then
