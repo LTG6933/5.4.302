@@ -4,17 +4,17 @@
 
 Nova 上游主要面向 5.10+，下面这些在 5.4 上不存在或名字不同：
 
-  1) <linux/pgtable.h>           5.8 才从 asm/pgtable.h 拆出来
-  2) <linux/pgtable_types.h>     5.4 叫 asm/pgtable-types.h
-  3) KERNEL_VERSION(a,b,c) 宏     有的编译单元没 include linux/version.h，
-                                  用它会在 -Werror 下直接报 function-like macro
-                                  未定义；改成数字版本码 329728 (= 5.8.0)
-  4) strncpy_from_user_nofault()  5.7 才有，5.4 只有 strncpy_from_user()
+  1) <linux/pgtable.h>            5.8 才从 asm/pgtable.h 拆出来
+  2) <linux/pgtable_types.h>      5.4 叫 asm/pgtable-types.h
+  3) KERNEL_VERSION(a,b,c) 宏      有的编译单元没 include linux/version.h，
+                                   在 -Werror 下会直接报宏未定义；改用数字 329728
+  4) strncpy_from_user_nofault()   5.7 才有，5.4 只有 strncpy_from_user()
+  5) __p4d_to_phys()               3 级页表配置下没有，用 p4d_val & PTE_ADDR_MASK
+  6) copy_to_kernel_nofault()      5.8 才有，5.4 是 probe_kernel_write
+  7) SECCOMP_ARCH_NATIVE_NR        5.9 才有，5.4 用 __NR_syscalls
+  8) fsnotify_ops.handle_inode_event  5.9 才有，5.4 只有 handle_event
 
-做法：
-  - 需要改动的文件先确保 include <linux/version.h>（只插一次）
-  - 头文件换成用数字版本码条件编译
-  - strncpy_from_user_nofault 注入回退实现
+前 7 项是符号级回退，第 8 项是结构级适配（要包一层 + 前向声明）。
 
 用法: fix_nova_54.py <kernel_root>
 """
@@ -25,9 +25,13 @@ import re
 import sys
 
 V58 = 5 * 65536 + 8 * 256          # 329728
+
 VER_HDR = '#include <linux/version.h>'
 VER_MARK = '/* KSU_54_SHIM: linux/version.h */'
 SHIM_MARK = '/* KSU_54_SHIM: strncpy_from_user_nofault */'
+OPS_MARK = '.handle_event = ksu_fsnotify_inode_event_54,'
+PROTO_MARK = '/* KSU_54_SHIM: fsnotify 前向声明 */'
+WRAP_MARK = '/* KSU_54_SHIM: fsnotify inode_event 回退 */'
 
 REWRITES = [
     ('#include <linux/pgtable.h>',
@@ -56,25 +60,12 @@ static inline long strncpy_from_user_nofault(char *dst,
 #endif
 #endif''' % V58
 
-# 符号级回退：5.4 上不存在的函数/宏，就地补一个等价实现
 SYMBOL_SHIMS = [
-    # __p4d_to_phys：5.8+ 才在 4 级页表配置下无条件提供，5.4 的 3 级配置里没有。
-    # p4d 在 3 级下是 fold 的，p4d_val 等于 pgd_val，__pte_to_phys 去掉属性位即可。
     ('__p4d_to_phys',
      '#define __p4d_to_phys',
      '''/* KSU_54_SHIM: __p4d_to_phys */
 #ifndef __p4d_to_phys
 #define __p4d_to_phys(p4d)	(p4d_val(p4d) & PTE_ADDR_MASK)
-#endif'''),
-    # copy_to_kernel_nofault：5.8 才有的封装，5.4 对应 probe_kernel_write
-    # SECCOMP_ARCH_NATIVE_NR：5.9 才定义（native 架构的系统调用上限），
-    # 5.4 只有 __NR_syscalls
-    ('SECCOMP_ARCH_NATIVE_NR',
-     '#define SECCOMP_ARCH_NATIVE_NR',
-     '''/* KSU_54_SHIM: SECCOMP_ARCH_NATIVE_NR */
-#ifndef SECCOMP_ARCH_NATIVE_NR
-#include <asm/unistd.h>
-#define SECCOMP_ARCH_NATIVE_NR	(__NR_syscalls)
 #endif'''),
     ('copy_to_kernel_nofault',
      '#define copy_to_kernel_nofault',
@@ -82,27 +73,26 @@ SYMBOL_SHIMS = [
 #ifndef copy_to_kernel_nofault
 #define copy_to_kernel_nofault(dst, src, size)	probe_kernel_write(dst, src, size)
 #endif'''),
+    ('SECCOMP_ARCH_NATIVE_NR',
+     '#define SECCOMP_ARCH_NATIVE_NR',
+     '''/* KSU_54_SHIM: SECCOMP_ARCH_NATIVE_NR */
+#ifndef SECCOMP_ARCH_NATIVE_NR
+#include <asm/unistd.h>
+#define SECCOMP_ARCH_NATIVE_NR\t(__NR_syscalls)
+#endif'''),
 ]
 
-# 结构级适配：5.4 的 fsnotify_ops 里没有 handle_inode_event（5.9 才有），
-# 且老回调 handle_event 的签名多了 iter_info、少了 mark。
-# 只能把 inode_event 包一层，从 iter_info 里把 mark 取出来再转调。
-OPS_PATCHES = [
-    (
-        'manager/pkg_observer.c',
-        '\t.handle_inode_event = ksu_handle_inode_event,',
-        '\t#if LINUX_VERSION_CODE >= 329728\n'
-        '\t.handle_inode_event = ksu_handle_inode_event,\n'
-        '\t#else\n'
-        '\t.handle_event = ksu_fsnotify_inode_event_54,\n'
-        '\t#endif',
-    ),
-]
+FS_PROTO = PROTO_MARK + '''
+#if LINUX_VERSION_CODE < %d
+static int ksu_fsnotify_inode_event_54(struct fsnotify_group *group,
+				       struct inode *inode, u32 mask,
+				       const void *data, int data_type,
+				       const struct qstr *file_name, u32 cookie,
+				       struct fsnotify_iter_info *iter_info);
+#endif''' % V58
 
-OPS_WRAPPER_MARK = '/* KSU_54_SHIM: fsnotify inode_event 回退 */'
-OPS_WRAPPER = '''
-/* KSU_54_SHIM: fsnotify inode_event 回退 */
-#if LINUX_VERSION_CODE < 329728
+FS_WRAP = WRAP_MARK + '''
+#if LINUX_VERSION_CODE < %d
 static int ksu_fsnotify_inode_event_54(struct fsnotify_group *group,
 				       struct inode *inode, u32 mask,
 				       const void *data, int data_type,
@@ -111,11 +101,17 @@ static int ksu_fsnotify_inode_event_54(struct fsnotify_group *group,
 {
 	struct fsnotify_mark *mark = NULL;
 
-	if (iter_info)
-		mark = iter_info->marks[FSNOTIFY_ITER_TYPE_INODE];
+	if (iter_info) {
+		/* 5.4 的枚举是 FSNOTIFY_OBJ_TYPE_INODE；5.9 才改名 ITER_TYPE。
+		 * 枚举成员不是宏，defined() 检测不到，所以这里直接用 5.4 的名字。 */
+		mark = iter_info->marks[FSNOTIFY_OBJ_TYPE_INODE];
+	}
 	return ksu_handle_inode_event(mark, mask, inode, NULL, file_name, cookie);
 }
-#endif'''
+#endif''' % V58
+
+PAT_OPS_FIELD = re.compile(r'^([ \t]*)\.handle_inode_event\s*=\s*ksu_handle_inode_event\s*,\s*$', re.M)
+PAT_OPS_DEF = re.compile(r'^([ \t]*)(?:static\s+)?(?:const\s+)?struct fsnotify_ops\s+\w+\s*=.*$', re.M)
 
 TARGET_DIRS = ('drivers/kernelsu',)
 EXTS = ('.c', '.h')
@@ -133,7 +129,6 @@ def walk_files(root):
 
 
 def insert_after_last_include(s, block, mark):
-    """把 block 插到最后一个顶层 #include 之后；已有 mark 则不动。"""
     if mark in s:
         return s, False
     lines = s.split('\n')
@@ -148,24 +143,36 @@ def insert_after_last_include(s, block, mark):
         elif t.startswith('#include') and depth == 0:
             last = i
     if last < 0:
-        # 全文没有顶层 include（include 都包在条件块里）：
-        # 落到文件顶部，但要在 version.h 那两行之后
         pos = 2 if VER_MARK in s else 0
-        out = lines[:pos] + [block] + lines[pos:]
-        return '\n'.join(out), True
-    out = lines[:last + 1] + [block] + lines[last + 1:]
-    return '\n'.join(out), True
+        return '\n'.join(lines[:pos] + [block] + lines[pos:]), True
+    return '\n'.join(lines[:last + 1] + [block] + lines[last + 1:]), True
 
 
-def insert_before_first_include(s, block):
-    """把 block 插到第一个顶层 #include 之前；已有则不插。"""
-    if block.split('\n')[-1] in s:
-        return s, False
-    lines = s.split('\n')
-    for i, ln in enumerate(lines):
-        if ln.strip().startswith('#include'):
-            return '\n'.join(lines[:i] + [block] + lines[i:]), True
-    return s, False
+def patch_fsnotify(s):
+    """结构级适配：ops 字段条件编译 + 前向声明 + 包装函数。返回 (s, 命中数)"""
+    n = 0
+    if OPS_MARK not in s:
+        def repl(m):
+            ind = m.group(1)
+            return (ind + '#if LINUX_VERSION_CODE >= %d\n' % V58
+                    + ind + '.handle_inode_event = ksu_handle_inode_event,\n'
+                    + ind + '#else\n'
+                    + ind + '.handle_event = ksu_fsnotify_inode_event_54,\n'
+                    + ind + '#endif')
+        s, cnt = PAT_OPS_FIELD.subn(repl, s, count=1)
+        if cnt:
+            n += 1
+    if PROTO_MARK not in s:
+        m = PAT_OPS_DEF.search(s)
+        if m:
+            ind = m.group(1)
+            blk = '\n'.join(ind + ln if ln else ln for ln in FS_PROTO.split('\n'))
+            s = s[:m.start()] + blk + '\n' + s[m.start():]
+            n += 1
+    if WRAP_MARK not in s:
+        s = s.rstrip('\n') + '\n' + FS_WRAP + '\n'
+        n += 1
+    return s, n
 
 
 def main():
@@ -184,6 +191,7 @@ def main():
         except OSError:
             continue
         orig = s
+        rel = os.path.relpath(path, root).replace(os.sep, '/')
         need = False
 
         for old, new in REWRITES:
@@ -205,35 +213,15 @@ def main():
                     n_shim += 1
                     need = True
 
-        # 需要条件编译判断，就必须让 LINUX_VERSION_CODE 可见（只插一次）
+        if rel.endswith('manager/pkg_observer.c'):
+            s, cnt = patch_fsnotify(s)
+            if cnt:
+                n_shim += cnt
+                need = True
+
         if need and VER_HDR not in s and VER_MARK not in s:
-            # 必须放在文件最前：pgtable 的改写块本身就含 #if，
-            # 插在"第一个 include"之前会落进那个 #if 里面，判断就失效了
             s = VER_MARK + '\n' + VER_HDR + '\n' + s
             n_ver += 1
-
-        rel = os.path.relpath(path, root).replace(os.sep, '/')
-        for target, old_txt, new_txt in OPS_PATCHES:
-            # 替换后的内容本身还包含原文本（在 #if 分支里），
-            # 所以用心跳标记判断：已经打过补丁就跳过
-            if '.handle_event = ksu_fsnotify_inode_event_54,' in s:
-                continue
-            if not rel.endswith(target):
-                continue
-            # 不假定缩进是 tab 还是空格，用正则保留原缩进
-            pat = re.compile(r'^([ \t]*)' + re.escape(old_txt.strip()) + r'\s*$', re.M)
-            s, n = pat.subn(lambda m: ''.join(
-                m.group(1) + ln.lstrip('\t') + '\n'
-                for ln in new_txt.strip().split('\n')), s, count=1)
-            if n:
-                n_shim += 1
-                need = True
-        if rel.endswith('manager/pkg_observer.c') \
-                and 'ksu_fsnotify_inode_event_54' in s \
-                and OPS_WRAPPER_MARK not in s:
-            s = s.rstrip('\n') + '\n' + OPS_WRAPPER + '\n'
-            n_shim += 1
-            need = True
 
         if s != orig:
             io.open(path, 'w', encoding='utf-8', errors='surrogateescape').write(s)
