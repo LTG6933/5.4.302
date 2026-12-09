@@ -32,6 +32,11 @@ on:
         type: boolean
         required: false
         default: false
+      apply_ksu:
+        description: 是否启用 KSU（关闭则 KSU/SUSFS 全部不编译，编出纯内核用于排查启动问题）
+        type: boolean
+        required: false
+        default: true
       force_kpm:
         description: 强制启用 KPM（去掉 Nova 的 5.10 版本门槛，5.4 上属实验性）
         type: boolean
@@ -203,7 +208,17 @@ jobs:
           DFC="arch/arm64/configs/${{ inputs.defconfig }}"
           if [ -f "$DFC" ]; then
             sed -i '/CONFIG_KSU_SUSFS/d' "$DFC"
-            OPTS="CONFIG_KSU=y CONFIG_KSU_MANUAL_SU=y CONFIG_KSU_SUSFS=y CONFIG_KSU_SUSFS_SUS_PATH=y CONFIG_KSU_SUSFS_SUS_MOUNT=y CONFIG_KSU_SUSFS_SUS_KSTAT=y CONFIG_KSU_SUSFS_SPOOF_UNAME=y CONFIG_KSU_SUSFS_ENABLE_LOG=y CONFIG_KSU_SUSFS_OPEN_REDIRECT=y CONFIG_KSU_SUSFS_SUS_MAP=y CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER=y CONFIG_KALLSYMS=y CONFIG_KALLSYMS_ALL=y CONFIG_KPM=y"
+            if [ "${{ inputs.apply_ksu }}" = "true" ]; then
+              # CONFIG 项与"是否覆盖文件"解耦：树内已集成 SUSFS 时，文件不覆盖但开关照开
+              OPTS="CONFIG_KSU=y CONFIG_KSU_MANUAL_SU=y CONFIG_KALLSYMS=y CONFIG_KALLSYMS_ALL=y CONFIG_KPM=y CONFIG_KSU_SUSFS=y CONFIG_KSU_SUSFS_SUS_PATH=y CONFIG_KSU_SUSFS_SUS_MOUNT=y CONFIG_KSU_SUSFS_SUS_KSTAT=y CONFIG_KSU_SUSFS_SPOOF_UNAME=y CONFIG_KSU_SUSFS_ENABLE_LOG=y CONFIG_KSU_SUSFS_OPEN_REDIRECT=y CONFIG_KSU_SUSFS_SUS_MAP=y CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER=y"
+              echo "  SUSFS 编译项已追加（12 项）"
+              if [ "${{ inputs.apply_susfs }}" != "true" ]; then
+                echo "  apply_susfs=false：使用树内已集成的 SUSFS，不覆盖任何文件"
+              fi
+            else
+              OPTS=""
+              echo "  apply_ksu=false：跳过 KSU/SUSFS 编译项，产出纯内核"
+            fi
             for opt in $OPTS; do echo "$opt" >> "$DFC"; done
             echo "  defconfig 已追加 SUSFS 项"
           fi
