@@ -248,6 +248,9 @@ jobs:
           # 5.4 没有 selinux_state.policy / policy_mutex，policydb 直接在 ss 里，
           # 上游把 handle_sepolicy 分成了 RCU 替换（>=5.10）和 stop_machine（<5.10）两套
           python3 "$KF/apply_nova_selinux.py" . "$KF/nova_selinux" || exit 1
+          # 上游 selinux/rules.c、sepolicy.c 是 unity build 写的，一个 include 都没有，
+          # 而这棵树是每个 .c 独立编译，得把等价的头和 5.4 的 extern 声明补上
+          python3 "$KF/patch_selinux_standalone.py" . || exit 1
           # 新版 Nova 面向 5.10+，把 5.8+ 才有的 <linux/pgtable.h> 换成条件编译
           python3 "$KF/fix_nova_54.py" . || exit 1
           # 只读扫描：一次性列出 Nova 里所有可能缺 5.4 API 的位置，
