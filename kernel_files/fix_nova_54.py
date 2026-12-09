@@ -29,6 +29,8 @@ V58 = 5 * 65536 + 8 * 256          # 329728
 VER_HDR = '#include <linux/version.h>'
 VER_MARK = '/* KSU_54_SHIM: linux/version.h */'
 SHIM_MARK = '/* KSU_54_SHIM: strncpy_from_user_nofault */'
+V57 = 5 * 65536 + 7 * 256          # 329472
+VDSO_MARK = '/* KSU_54_SHIM: vdso_clock_mode */'
 OPS_MARK = '.handle_event = ksu_fsnotify_inode_event_54,'
 PROTO_MARK = '/* KSU_54_SHIM: fsnotify 前向声明 */'
 WRAP_MARK = '/* KSU_54_SHIM: fsnotify inode_event 回退 */'
@@ -158,6 +160,24 @@ def insert_after_last_include(s, block, mark):
     return '\n'.join(lines[:last + 1] + [block] + lines[last + 1:]), True
 
 
+def patch_vdso_clock_mode(s):
+    """clocksource.vdso_clock_mode 是 5.7 才加的成员，5.4 上整条赋值包起来跳过。"""
+    if VDSO_MARK in s or '->vdso_clock_mode' not in s:
+        return s, 0
+    i = s.find('->vdso_clock_mode')
+    ls = s.rfind('\n', 0, i) + 1
+    semi = s.find(';', i)
+    if semi < 0:
+        return s, 0
+    stmt = s[ls:semi + 1]
+    ind = re.match(r'[ \t]*', stmt).group(0)
+    blk = (ind + VDSO_MARK + '\n'
+           + ind + '#if LINUX_VERSION_CODE >= %d /* 5.7.0 */\n' % V57
+           + stmt + '\n'
+           + ind + '#endif')
+    return s[:ls] + blk + s[semi + 1:], 1
+
+
 def patch_fsnotify(s):
     """结构级适配：ops 字段条件编译 + 前向声明 + 包装函数。返回 (s, 命中数)"""
     n = 0
@@ -222,6 +242,12 @@ def main():
                 if added:
                     n_shim += 1
                     need = True
+
+        if rel.endswith('extension/cpu_spoof.c'):
+            s, cnt = patch_vdso_clock_mode(s)
+            if cnt:
+                n_shim += cnt
+                need = True
 
         if rel.endswith('manager/pkg_observer.c'):
             s, cnt = patch_fsnotify(s)
