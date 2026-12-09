@@ -67,6 +67,15 @@ SYMBOL_SHIMS = [
 #define __p4d_to_phys(p4d)	(p4d_val(p4d) & PTE_ADDR_MASK)
 #endif'''),
     # copy_to_kernel_nofault：5.8 才有的封装，5.4 对应 probe_kernel_write
+    # SECCOMP_ARCH_NATIVE_NR：5.9 才定义（native 架构的系统调用上限），
+    # 5.4 只有 __NR_syscalls
+    ('SECCOMP_ARCH_NATIVE_NR',
+     '#define SECCOMP_ARCH_NATIVE_NR',
+     '''/* KSU_54_SHIM: SECCOMP_ARCH_NATIVE_NR */
+#ifndef SECCOMP_ARCH_NATIVE_NR
+#include <asm/unistd.h>
+#define SECCOMP_ARCH_NATIVE_NR	(__NR_syscalls)
+#endif'''),
     ('copy_to_kernel_nofault',
      '#define copy_to_kernel_nofault',
      '''/* KSU_54_SHIM: copy_to_kernel_nofault */
