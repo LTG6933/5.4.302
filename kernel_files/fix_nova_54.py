@@ -218,8 +218,14 @@ def main():
             # 所以用心跳标记判断：已经打过补丁就跳过
             if '.handle_event = ksu_fsnotify_inode_event_54,' in s:
                 continue
-            if rel.endswith(target) and old_txt in s:
-                s = s.replace(old_txt, new_txt, 1)
+            if not rel.endswith(target):
+                continue
+            # 不假定缩进是 tab 还是空格，用正则保留原缩进
+            pat = re.compile(r'^([ \t]*)' + re.escape(old_txt.strip()) + r'\s*$', re.M)
+            s, n = pat.subn(lambda m: ''.join(
+                m.group(1) + ln.lstrip('\t') + '\n'
+                for ln in new_txt.strip().split('\n')), s, count=1)
+            if n:
                 n_shim += 1
                 need = True
         if rel.endswith('manager/pkg_observer.c') \
