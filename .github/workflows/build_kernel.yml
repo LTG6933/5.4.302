@@ -223,6 +223,16 @@ jobs:
           echo "=== 5) defconfig 开启 SUSFS ==="
           DFC="arch/arm64/configs/${{ inputs.defconfig }}"
           if [ -f "$DFC" ]; then
+            # 先修正与 InkyPen 树（5.10 回移植）不兼容的 cgroup 选项：
+            # 树的 netprio_cgroup.h 用 css->cgroup->id，而 5.4 的 struct cgroup 没有 id 字段
+            for k in CONFIG_CGROUP_NET_PRIO CONFIG_CGROUP_NET_CLASSID; do
+              if grep -q "^${k}=y" "$DFC"; then
+                sed -i "s/^${k}=y/# ${k} is not set/" "$DFC"
+                echo "  已关闭 ${k}（5.4 struct cgroup 无 id 字段，开了会编译失败）"
+              elif grep -q "^# ${k} is not set" "$DFC"; then
+                echo "  ${k} 已是关闭状态"
+              fi
+            done
             sed -i '/CONFIG_KSU_SUSFS/d' "$DFC"
             if [ "${{ inputs.apply_ksu }}" = "true" ]; then
               # CONFIG 项与"是否覆盖文件"解耦：树内已集成 SUSFS 时，文件不覆盖但开关照开
