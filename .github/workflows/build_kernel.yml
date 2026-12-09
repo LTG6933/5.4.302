@@ -236,6 +236,14 @@ jobs:
           rm -rf drivers/kernelsu
           mkdir -p drivers/kernelsu
           cp -a "$NOVA_SRC/kernel/." drivers/kernelsu/
+          # 新版 Nova 把共享 uapi 放在仓库根目录的 uapi/，而 kernel/policy/allowlist.h
+          # 里写的是 #include "uapi/app_profile.h"，所以要把它一起带进 drivers/kernelsu
+          if [ -d "$NOVA_SRC/uapi" ]; then
+            cp -a "$NOVA_SRC/uapi" drivers/kernelsu/uapi
+            echo "  已带上 uapi/ ($(ls drivers/kernelsu/uapi | wc -l) 项)"
+          else
+            echo "  WARN: 仓库根目录没有 uapi/"
+          fi
           # 版本戳：让 Kbuild 里的 KSU_VERSION 走它自己的算法
           # (30000 + RELEASE_COMMITS + 996)，只把 KSU_SRC 和 FULL 版本修正到 Nova 自己
           if [ -f drivers/kernelsu/Kbuild ]; then
