@@ -36,11 +36,16 @@ def main():
                'KSU_VERSION_FULL := v$(VERSION_TAG)-%s@%s' % (sha, br),
                s, flags=re.M)
     if s == before:
-        print('  WARN: 未匹配到 KSU_SRC / KSU_VERSION_FULL')
+        # 上游一旦改动这两个变量的写法，静默跳过会让 FULL 版本串成内核树的，
+        # 所以这里直接失败，让 workflow 的 || exit 1 接住
+        print('  ERROR: 未匹配到 KSU_SRC / KSU_VERSION_FULL，上游可能改了变量写法')
+        return 1
     io.open(p, 'w', encoding='utf-8').write(s)
     for ln in s.split('\n'):
         if re.match(r'^(VERSION_BASE|VERSION_OFFSET|KSU_SRC|KSU_VERSION_FULL)|^KSU_VERSION\s', ln):
             print('    ' + ln)
+    print('  提示: KSU_VERSION = VERSION_BASE + RELEASE_COMMITS + VERSION_OFFSET，'
+          'RELEASE_COMMITS 由 workflow 里打印的上游 commit 总数决定')
     return 0
 
 
