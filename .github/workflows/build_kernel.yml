@@ -114,11 +114,12 @@ jobs:
           fi
 
       - name: Apply SUSFS 2.4.0 (odin overlay)
-        if: ${{ inputs.apply_susfs }}
         run: |
           set -e
           cd kernel
           KF="$GITHUB_WORKSPACE/kernel_files"
+          APPLY_SUSFS="${{ inputs.apply_susfs }}"
+          if [ "$APPLY_SUSFS" = "true" ]; then
           echo "=== 1) 覆盖 SUSFS 2.4.0 核心文件 ==="
           cp "$KF/fs/susfs.c" fs/susfs.c
           cp "$KF/include/linux/susfs.h" include/linux/susfs.h
@@ -150,6 +151,31 @@ jobs:
             if [ -n "$LEFT" ]; then echo "仍有残留:"; echo "$LEFT"; exit 1; fi
             echo "全树已清空"
           fi
+          echo "=== 2) 清理 1.5.x 的 susfs_task_state 引用 ==="
+          mapfile -t FILES < <(grep -rl "susfs_task_state" --include='*.c' --include='*.h' . 2>/dev/null || true)
+          for f in "${FILES[@]}"; do
+            echo "  $f"
+            sed -i 's/current->susfs_task_state[[:space:]]*&[[:space:]]*TASK_STRUCT_NON_ROOT_USER_APP_PROC/susfs_is_current_app_uid()/g' "$f"
+            sed -i 's/current->susfs_task_state[[:space:]]*&[[:space:]]*TASK_STRUCT_ROOT_USER_APP_PROC/0/g' "$f"
+          done
+          echo "=== 2b) 扫描 1.5.x 专属符号残留 ==="
+          for sym in INODE_STATE_SUS_KSTAT INODE_STATE_SUS_MOUNT TASK_STRUCT_NON_ROOT_USER_APP_PROC TASK_STRUCT_ROOT_USER_APP_PROC susfs_task_state; do
+            HIT=$(grep -rn "$sym" --include='*.c' --include='*.h' fs include security mm kernel drivers net 2>/dev/null | head -6 || true)
+            if [ -n "$HIT" ]; then echo "  [!] $sym 残留:"; echo "$HIT"; fi
+          done
+          echo "  扫描完成"
+          echo "=== 2c) 扫描 DEFAULT_SUS_MNT_* 旧挂载 ID 宏 ==="
+          SUSMNT=$(grep -rn "DEFAULT_SUS_MNT" --include='*.c' --include='*.h' fs mm kernel security drivers net 2>/dev/null | head -8 || true)
+          if [ -n "$SUSMNT" ]; then echo "DEFAULT_SUS_MNT_* 残留:"; echo "$SUSMNT"; exit 1; fi
+          echo "  挂载 ID 宏已统一"
+          else
+            echo "=== 1) apply_susfs=false：使用树内已集成的 SUSFS，不覆盖任何文件 ==="
+            grep -m1 SUSFS_VERSION include/linux/susfs.h || echo "  WARN: 树内 susfs.h 里没有版本宏"
+            echo "  树内 SUSFS 代码分布:"
+            for f in fs/namespace.c fs/stat.c fs/statfs.c fs/readdir.c fs/proc_namespace.c; do
+              if [ -f "$f" ]; then echo "    $f: $(grep -c susfs "$f") 处"; fi
+            done
+          fi
           echo "=== 1d) 集成 SukiSU-Nova v3（替换 drivers/kernelsu）==="
           NOVA_SRC="${RUNNER_TEMP}/nova-src"
           rm -rf "$NOVA_SRC"
@@ -168,23 +194,6 @@ jobs:
             fi
           fi
           grep -m1 "VERSION_BASE" drivers/kernelsu/Makefile || true
-          echo "=== 2) 清理 1.5.x 的 susfs_task_state 引用 ==="
-          mapfile -t FILES < <(grep -rl "susfs_task_state" --include='*.c' --include='*.h' . 2>/dev/null || true)
-          for f in "${FILES[@]}"; do
-            echo "  $f"
-            sed -i 's/current->susfs_task_state[[:space:]]*&[[:space:]]*TASK_STRUCT_NON_ROOT_USER_APP_PROC/susfs_is_current_app_uid()/g' "$f"
-            sed -i 's/current->susfs_task_state[[:space:]]*&[[:space:]]*TASK_STRUCT_ROOT_USER_APP_PROC/0/g' "$f"
-          done
-          echo "=== 2b) 扫描 1.5.x 专属符号残留 ==="
-          for sym in INODE_STATE_SUS_KSTAT INODE_STATE_SUS_MOUNT TASK_STRUCT_NON_ROOT_USER_APP_PROC TASK_STRUCT_ROOT_USER_APP_PROC susfs_task_state; do
-            HIT=$(grep -rn "$sym" --include='*.c' --include='*.h' fs include security mm kernel drivers net 2>/dev/null | head -6 || true)
-            if [ -n "$HIT" ]; then echo "  [!] $sym 残留:"; echo "$HIT"; fi
-          done
-          echo "  扫描完成"
-          echo "=== 2c) 扫描 DEFAULT_SUS_MNT_* 旧挂载 ID 宏 ==="
-          SUSMNT=$(grep -rn "DEFAULT_SUS_MNT" --include='*.c' --include='*.h' fs mm kernel security drivers net 2>/dev/null | head -8 || true)
-          if [ -n "$SUSMNT" ]; then echo "DEFAULT_SUS_MNT_* 残留:"; echo "$SUSMNT"; exit 1; fi
-          echo "  挂载 ID 宏已统一"
           echo "=== 3) 补 SUSFS Kconfig ==="
           if ! grep -q "^config KSU_SUSFS$" drivers/kernelsu/Kconfig; then
             cat "$KF/susfs_kconfig.txt" >> drivers/kernelsu/Kconfig
