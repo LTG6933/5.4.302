@@ -84,6 +84,39 @@ SYMBOL_SHIMS = [
 #endif'''),
 ]
 
+# 结构级适配：5.4 的 fsnotify_ops 里没有 handle_inode_event（5.9 才有），
+# 且老回调 handle_event 的签名多了 iter_info、少了 mark。
+# 只能把 inode_event 包一层，从 iter_info 里把 mark 取出来再转调。
+OPS_PATCHES = [
+    (
+        'manager/pkg_observer.c',
+        '\t.handle_inode_event = ksu_handle_inode_event,',
+        '\t#if LINUX_VERSION_CODE >= 329728\n'
+        '\t.handle_inode_event = ksu_handle_inode_event,\n'
+        '\t#else\n'
+        '\t.handle_event = ksu_fsnotify_inode_event_54,\n'
+        '\t#endif',
+    ),
+]
+
+OPS_WRAPPER_MARK = '/* KSU_54_SHIM: fsnotify inode_event 回退 */'
+OPS_WRAPPER = '''
+/* KSU_54_SHIM: fsnotify inode_event 回退 */
+#if LINUX_VERSION_CODE < 329728
+static int ksu_fsnotify_inode_event_54(struct fsnotify_group *group,
+				       struct inode *inode, u32 mask,
+				       const void *data, int data_type,
+				       const struct qstr *file_name, u32 cookie,
+				       struct fsnotify_iter_info *iter_info)
+{
+	struct fsnotify_mark *mark = NULL;
+
+	if (iter_info)
+		mark = iter_info->marks[FSNOTIFY_ITER_TYPE_INODE];
+	return ksu_handle_inode_event(mark, mask, inode, NULL, file_name, cookie);
+}
+#endif'''
+
 TARGET_DIRS = ('drivers/kernelsu',)
 EXTS = ('.c', '.h')
 
@@ -179,9 +212,26 @@ def main():
             s = VER_MARK + '\n' + VER_HDR + '\n' + s
             n_ver += 1
 
+        rel = os.path.relpath(path, root).replace(os.sep, '/')
+        for target, old_txt, new_txt in OPS_PATCHES:
+            # 替换后的内容本身还包含原文本（在 #if 分支里），
+            # 所以用心跳标记判断：已经打过补丁就跳过
+            if '.handle_event = ksu_fsnotify_inode_event_54,' in s:
+                continue
+            if rel.endswith(target) and old_txt in s:
+                s = s.replace(old_txt, new_txt, 1)
+                n_shim += 1
+                need = True
+        if rel.endswith('manager/pkg_observer.c') \
+                and 'ksu_fsnotify_inode_event_54' in s \
+                and OPS_WRAPPER_MARK not in s:
+            s = s.rstrip('\n') + '\n' + OPS_WRAPPER + '\n'
+            n_shim += 1
+            need = True
+
         if s != orig:
             io.open(path, 'w', encoding='utf-8', errors='surrogateescape').write(s)
-            print('  修正 %s' % os.path.relpath(path, root))
+            print('  修正 %s' % rel)
 
     if not (n_hdr or n_shim or n_ver):
         print('  无需修正')
