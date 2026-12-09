@@ -114,11 +114,49 @@ def patch_selinux(root):
     return 0
 
 
+
+MODULE_FORCE = '''
+	/*
+	 * OS4 移植适配：内核版本（5.4.298/302）与 vendor 模块的 vermagic 不一致时
+	 * 5.4 默认拒绝加载。这里强制忽略 modversions CRC 和 vermagic，
+	 * 让 ramdisk 里的 vendor 模块能在任意 5.4.x 内核上加载。
+	 */
+	flags |= MODULE_INIT_IGNORE_MODVERSIONS;
+	flags |= MODULE_INIT_IGNORE_VERMAGIC;
+'''
+
+
+def patch_module_check(root):
+    p = os.path.join(root, 'kernel', 'module.c')
+    if not os.path.exists(p):
+        print('  WARN: 找不到 %s' % p)
+        return 0
+    src = open(p, encoding='utf-8', errors='replace').read()
+    if 'flags |= MODULE_INIT_IGNORE_VERMAGIC' in src:
+        print('  module.c: 强制忽略版本校验已存在，跳过')
+        return 0
+    if 'MODULE_INIT_IGNORE_VERMAGIC' not in src:
+        print('  module.c: 没有 MODULE_INIT_IGNORE_VERMAGIC 常量，跳过（5.4 早期版本）')
+        return 0
+
+    m = re.search(r'(static int load_module\(struct load_info \*info, const char __user \*uargs,\s*\n\s*int flags\)\n\{\n\tstruct module \*mod;\n\tlong err = 0;\n)\n?(\tchar \*after_dashes;\n)?', src)
+    if not m:
+        # 退化匹配：只在 long err = 0; 后插
+        m = re.search(r'(static int load_module\([^)]*int flags\)\n\{\n\tstruct module \*mod;\n\tlong err = 0;\n)', src)
+        if not m:
+            print('  ERROR: module.c 里找不到 load_module() 开头')
+            return 1
+    src = src[:m.end()] + MODULE_FORCE + src[m.end():]
+    open(p, 'w', encoding='utf-8').write(src)
+    print('  module.c: 已强制忽略 modversions CRC 和 vermagic')
+    return 0
+
 def check_existing(root):
     checks = [
         ('fs/namespace.c', 'path_umount', 'path_umount() 实现'),
         ('fs/internal.h', 'path_umount', 'path_umount 声明'),
         ('kernel/module.c', 'MODULE_INIT_IGNORE_MODVERSIONS', '模块校验 flags'),
+        ('kernel/module.c', 'flags |= MODULE_INIT_IGNORE_VERMAGIC', '强制忽略版本校验'),
     ]
     for f, key, desc in checks:
         p = os.path.join(root, f)
@@ -142,6 +180,9 @@ def main():
     if rc:
         return rc
     rc = patch_selinux(root)
+    if rc:
+        return rc
+    rc = patch_module_check(root)
     if rc:
         return rc
     print('  5.10 特性补齐完成')
