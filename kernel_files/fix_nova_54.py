@@ -85,6 +85,44 @@ SYMBOL_SHIMS = [
 #ifndef copy_to_kernel_nofault
 #define copy_to_kernel_nofault(dst, src, size)	probe_kernel_write(dst, src, size)
 #endif'''),
+    # copy_from_user_nofault / copy_to_user_nofault：5.8 才进 uaccess.h。
+    # 5.4 用 __copy_*_user_inatomic 包 pagefault_disable 实现同样语义：
+    # 不触发缺页处理，失败就立刻返回。access_ok 在 5.4 是三参数，这里不调它，
+    # __copy_*_user_inatomic 自己会做边界检查。
+    ('copy_from_user_nofault',
+     'long copy_from_user_nofault(void *dst',
+     '''/* KSU_54_SHIM: copy_from_user_nofault */
+#if LINUX_VERSION_CODE < %d
+#ifndef copy_from_user_nofault
+static inline long copy_from_user_nofault(void *dst,
+					 const void __user *src, size_t size)
+{
+	long ret;
+
+	pagefault_disable();
+	ret = __copy_from_user_inatomic(dst, src, size);
+	pagefault_enable();
+	return ret ? -EFAULT : 0;
+}
+#endif
+#endif''' % V58),
+    ('copy_to_user_nofault',
+     'long copy_to_user_nofault(void __user *dst',
+     '''/* KSU_54_SHIM: copy_to_user_nofault */
+#if LINUX_VERSION_CODE < %d
+#ifndef copy_to_user_nofault
+static inline long copy_to_user_nofault(void __user *dst,
+					const void *src, size_t size)
+{
+	long ret;
+
+	pagefault_disable();
+	ret = __copy_to_user_inatomic(dst, src, size);
+	pagefault_enable();
+	return ret ? -EFAULT : 0;
+}
+#endif
+#endif''' % V58),
     ('SECCOMP_ARCH_NATIVE_NR',
      '#define SECCOMP_ARCH_NATIVE_NR',
      '''/* KSU_54_SHIM: SECCOMP_ARCH_NATIVE_NR */
