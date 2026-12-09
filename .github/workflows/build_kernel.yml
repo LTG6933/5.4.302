@@ -76,7 +76,7 @@ jobs:
         run: |
           set -e
           git clone --depth 1 --filter=blob:none --sparse \
-            -b "android-11.0.0_r48" \
+            -b "mirror-goog-llvm-r639965-release" \
             https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86 clang
           cd clang
           git sparse-checkout set "clang-r596125"
