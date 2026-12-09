@@ -246,12 +246,16 @@ jobs:
           fi
           # 新版 Nova 面向 5.10+，把 5.8+ 才有的 <linux/pgtable.h> 换成条件编译
           python3 "$KF/fix_nova_54.py" . || exit 1
-          # fsnotify 适配内联（不依赖 kernel_files 里的脚本版本）：
+          # fsnotify 适配内联（不依赖 kernel_files 里的脚本版本）
           # 5.4 的 struct fsnotify_ops 没有 handle_inode_event 字段（5.9 才有），
           # 老回调 handle_event 多一个 iter_info、少一个 mark，只能包一层转调。
+          # 注意：匹配用正则，不假定缩进是 tab 还是空格——上一版写死 tab，
+          # 源码是空格时匹配不到，却被误报成"已是适配状态"。
           python3 - <<'KSUFS'
-          import io, os
+          import io, os, re
           p = 'drivers/kernelsu/manager/pkg_observer.c'
+          MARK_OPS = '.handle_event = ksu_fsnotify_inode_event_54,'
+          MARK_WRAP = '/* KSU_54_SHIM: fsnotify inode_event 回退 */'
           WRAP = """
           /* KSU_54_SHIM: fsnotify inode_event 回退 */
           #if LINUX_VERSION_CODE < 329728
@@ -269,26 +273,38 @@ jobs:
           }
           #endif
           """
-          OLD = '\t.handle_inode_event = ksu_handle_inode_event,'
-          NEW = ('\t#if LINUX_VERSION_CODE >= 329728\n'
-                 '\t.handle_inode_event = ksu_handle_inode_event,\n'
-                 '\t#else\n'
-                 '\t.handle_event = ksu_fsnotify_inode_event_54,\n'
-                 '\t#endif')
+          PAT = re.compile(r'^([ \t]*)\.handle_inode_event\s*=\s*ksu_handle_inode_event\s*,\s*$', re.M)
+
+
+          def repl(m):
+              ind = m.group(1)
+              return (ind + '#if LINUX_VERSION_CODE >= 329728\n'
+                      + ind + '.handle_inode_event = ksu_handle_inode_event,\n'
+                      + ind + '#else\n'
+                      + ind + '.handle_event = ksu_fsnotify_inode_event_54,\n'
+                      + ind + '#endif')
+
+
           if not os.path.exists(p):
               print('  WARN: 没找到 %s' % p)
           else:
-              s2 = io.open(p, encoding='utf-8', errors='surrogateescape').read()
-              orig = s2
-              if '.handle_event = ksu_fsnotify_inode_event_54,' not in s2 and OLD in s2:
-                  s2 = s2.replace(OLD, NEW, 1)
-              if 'ksu_fsnotify_inode_event_54' in s2 and 'KSU_54_SHIM: fsnotify inode_event 回退' not in s2:
-                  s2 = s2.rstrip('\n') + '\n' + WRAP + '\n'
-              if s2 != orig:
-                  io.open(p, 'w', encoding='utf-8', errors='surrogateescape').write(s2)
-                  print('  pkg_observer.c: fsnotify 已适配（5.4 走 handle_event 包装）')
+              t = io.open(p, encoding='utf-8', errors='surrogateescape').read()
+              orig = t
+              if MARK_OPS in t:
+                  print('  pkg_observer.c: ops 已含 handle_event 包装')
               else:
-                  print('  pkg_observer.c: 已是适配状态，跳过')
+                  t, n = PAT.subn(repl, t, count=1)
+                  if n:
+                      print('  pkg_observer.c: ops 字段已换成条件编译')
+                  else:
+                      print('  WARN: pkg_observer.c 里没匹配到 .handle_inode_event 赋值，源码写法可能变了')
+              if MARK_OPS in t and MARK_WRAP not in t:
+                  t = t.rstrip('\n') + '\n' + WRAP + '\n'
+                  print('  pkg_observer.c: 已追加 5.4 包装函数')
+              if t != orig:
+                  io.open(p, 'w', encoding='utf-8', errors='surrogateescape').write(t)
+              else:
+                  print('  pkg_observer.c: 无变化')
           KSUFS
           # 版本戳可核对性：把上游 commit 总数和预期版本号打进日志，
           # 免得 API 被限流时 RELEASE_COMMITS 为空、KSU_VERSION 静默退化成 30997
