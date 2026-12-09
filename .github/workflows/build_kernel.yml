@@ -247,15 +247,28 @@ jobs:
           # 新版 Nova 面向 5.10+，把 5.8+ 才有的 <linux/pgtable.h> 换成条件编译
           python3 "$KF/fix_nova_54.py" . || exit 1
           # fsnotify 适配内联（不依赖 kernel_files 里的脚本版本）
-          # 5.4 的 struct fsnotify_ops 没有 handle_inode_event 字段（5.9 才有），
-          # 老回调 handle_event 多一个 iter_info、少一个 mark，只能包一层转调。
-          # 注意：匹配用正则，不假定缩进是 tab 还是空格——上一版写死 tab，
-          # 源码是空格时匹配不到，却被误报成"已是适配状态"。
+          # 5.4 的 fsnotify_ops 没有 handle_inode_event（5.9 才有），老回调 handle_event
+          # 多一个 iter_info、少一个 mark，只能包一层转调。三个坑：
+          #   1) 匹配不能假定缩进是 tab 还是空格
+          #   2) 包装函数在文件末尾，结构体在前，必须有前向声明
+          #   3) 索引枚举 5.4 叫 FSNOTIFY_OBJ_TYPE_INODE（5.9 改 ITER_TYPE），
+          #      枚举成员不是宏，#if defined() 检测不到，直接用 5.4 的名字
           python3 - <<'KSUFS'
           import io, os, re
           p = 'drivers/kernelsu/manager/pkg_observer.c'
           MARK_OPS = '.handle_event = ksu_fsnotify_inode_event_54,'
+          MARK_PROTO = '/* KSU_54_SHIM: fsnotify 前向声明 */'
           MARK_WRAP = '/* KSU_54_SHIM: fsnotify inode_event 回退 */'
+          PROTO = """
+          /* KSU_54_SHIM: fsnotify 前向声明 */
+          #if LINUX_VERSION_CODE < 329728
+          static int ksu_fsnotify_inode_event_54(struct fsnotify_group *group,
+          				       struct inode *inode, u32 mask,
+          				       const void *data, int data_type,
+          				       const struct qstr *file_name, u32 cookie,
+          				       struct fsnotify_iter_info *iter_info);
+          #endif
+          """
           WRAP = """
           /* KSU_54_SHIM: fsnotify inode_event 回退 */
           #if LINUX_VERSION_CODE < 329728
@@ -268,12 +281,13 @@ jobs:
           	struct fsnotify_mark *mark = NULL;
 
           	if (iter_info)
-          		mark = iter_info->marks[FSNOTIFY_ITER_TYPE_INODE];
+          		mark = iter_info->marks[FSNOTIFY_OBJ_TYPE_INODE];
           	return ksu_handle_inode_event(mark, mask, inode, NULL, file_name, cookie);
           }
           #endif
           """
           PAT = re.compile(r'^([ \t]*)\.handle_inode_event\s*=\s*ksu_handle_inode_event\s*,\s*$', re.M)
+          PAT_OPS = re.compile(r'^([ \t]*)(?:static\s+)?(?:const\s+)?struct fsnotify_ops\s+\w+\s*=.*$', re.M)
 
 
           def repl(m):
@@ -294,11 +308,18 @@ jobs:
                   print('  pkg_observer.c: ops 已含 handle_event 包装')
               else:
                   t, n = PAT.subn(repl, t, count=1)
-                  if n:
-                      print('  pkg_observer.c: ops 字段已换成条件编译')
+                  print('  pkg_observer.c: ops 字段已换成条件编译' if n
+                        else '  WARN: 没匹配到 .handle_inode_event 赋值')
+              if MARK_PROTO not in t:
+                  m = PAT_OPS.search(t)
+                  if m:
+                      ind = m.group(1)
+                      blk = '\n'.join(ind + ln if ln else ln for ln in PROTO.strip('\n').split('\n'))
+                      t = t[:m.start()] + blk + '\n' + t[m.start():]
+                      print('  pkg_observer.c: 已加前向声明')
                   else:
-                      print('  WARN: pkg_observer.c 里没匹配到 .handle_inode_event 赋值，源码写法可能变了')
-              if MARK_OPS in t and MARK_WRAP not in t:
+                      print('  WARN: 没找到 struct fsnotify_ops 定义')
+              if MARK_WRAP not in t:
                   t = t.rstrip('\n') + '\n' + WRAP + '\n'
                   print('  pkg_observer.c: 已追加 5.4 包装函数')
               if t != orig:
