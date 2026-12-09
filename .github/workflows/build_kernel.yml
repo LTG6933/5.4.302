@@ -244,10 +244,16 @@ jobs:
             done
             # clang 22 支持 LTO：5.4 用 full LTO（CONFIG_LTO_CLANG）
             # 关掉 LTO_NONE，打开 LTO + LTO_CLANG
-            # 清理所有已有的 LTO/CFI 相关行，再统一写入，避免同一符号重复
-            sed -i '/^CONFIG_LTO/d; /^# CONFIG_LTO/d; /^CONFIG_CFI_CLANG/d; /^# CONFIG_CFI_CLANG/d' "$DFC" 2>/dev/null || true
-            printf '\nCONFIG_LTO=y\nCONFIG_LTO_CLANG=y\n# CONFIG_CFI_CLANG is not set\n' >> "$DFC"
-            echo "  已启用 LTO（clang 22 full LTO，CFI 暂关）"
+            # LTO：配置里已经开了就尊重它（原版 OS4 配置是 LTO_CLANG+CFI_CLANG），
+            # 没开则补上；不强制关闭 CFI，避免破坏与原内核一致的布局
+            if grep -q "^CONFIG_LTO_CLANG=y" "$DFC"; then
+              echo "  defconfig 已含 CONFIG_LTO_CLANG=y（保留原样）"
+              grep -E "^CONFIG_LTO|^CONFIG_CFI" "$DFC" | head -6
+            else
+              sed -i '/^CONFIG_LTO_NONE/d; /^# CONFIG_LTO_NONE/d' "$DFC" 2>/dev/null || true
+              printf '\nCONFIG_LTO=y\nCONFIG_LTO_CLANG=y\n' >> "$DFC"
+              echo "  已注入 LTO（clang 22 full LTO）"
+            fi
             sed -i '/CONFIG_KSU_SUSFS/d' "$DFC"
             if [ "${{ inputs.apply_ksu }}" = "true" ]; then
               # CONFIG 项与"是否覆盖文件"解耦：树内已集成 SUSFS 时，文件不覆盖但开关照开
