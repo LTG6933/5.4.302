@@ -79,9 +79,9 @@ jobs:
             -b "android-11.0.0_r48" \
             https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86 clang
           cd clang
-          git sparse-checkout set "clang-r383902"
-          echo "CLANG_BIN=$PWD/clang-r383902/bin" >> "$GITHUB_ENV"
-          "$PWD/clang-r383902/bin/clang" --version
+          git sparse-checkout set "clang-r596125"
+          echo "CLANG_BIN=$PWD/clang-r596125/bin" >> "$GITHUB_ENV"
+          "$PWD/clang-r596125/bin/clang" --version
 
       - name: Fetch kernel source
         run: |
@@ -91,9 +91,9 @@ jobs:
           cd kernel
           git rev-parse --short HEAD > ../kernel_commit.txt
           head -5 Makefile
-          if [ -x scripts/tools/clang-r383902b1/bin/clang ]; then
-            echo "CLANG_BIN=$PWD/scripts/tools/clang-r383902b1/bin" >> "$GITHUB_ENV"
-            echo "使用树内自带 clang-r383902b1"
+          if [ -x scripts/tools/clang-r596125b1/bin/clang ]; then
+            echo "CLANG_BIN=$PWD/scripts/tools/clang-r596125b1/bin" >> "$GITHUB_ENV"
+            echo "使用树内自带 clang-r596125b1"
           fi
 
       - name: Install custom defconfigs
@@ -242,6 +242,12 @@ jobs:
                 echo "  ${k} 已是关闭状态"
               fi
             done
+            # clang 22 支持 LTO：5.4 用 full LTO（CONFIG_LTO_CLANG）
+            # 关掉 LTO_NONE，打开 LTO + LTO_CLANG
+            # 清理所有已有的 LTO/CFI 相关行，再统一写入，避免同一符号重复
+            sed -i '/^CONFIG_LTO/d; /^# CONFIG_LTO/d; /^CONFIG_CFI_CLANG/d; /^# CONFIG_CFI_CLANG/d' "$DFC" 2>/dev/null || true
+            printf '\nCONFIG_LTO=y\nCONFIG_LTO_CLANG=y\n# CONFIG_CFI_CLANG is not set\n' >> "$DFC"
+            echo "  已启用 LTO（clang 22 full LTO，CFI 暂关）"
             sed -i '/CONFIG_KSU_SUSFS/d' "$DFC"
             if [ "${{ inputs.apply_ksu }}" = "true" ]; then
               # CONFIG 项与"是否覆盖文件"解耦：树内已集成 SUSFS 时，文件不覆盖但开关照开
