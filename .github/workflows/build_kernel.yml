@@ -339,12 +339,13 @@ jobs:
           fi
           # 版本戳：让 Kbuild 里的 KSU_VERSION 走它自己的算法
           # (30000 + RELEASE_COMMITS + 996)，只把 KSU_SRC 和 FULL 版本修正到 Nova 自己
-          if [ -f drivers/kernelsu/Kbuild ]; then
-            python3 "$KF/nova_version_patch.py" drivers/kernelsu/Kbuild "$NOVA_SHA" "$NOVA_BR" || exit 1
-          fi
-          if [ -f drivers/kernelsu/Makefile ]; then
-            python3 "$KF/nova_version_patch.py" drivers/kernelsu/Makefile "$NOVA_SHA" "$NOVA_BR" || true
-          fi
+          # 只对含 KSU_SRC 定义的文件调用，新版 kernel/Makefile 只是薄入口，
+          # 里面没有版本变量，调它会误报「未匹配」而被误当成失败
+          for mf in drivers/kernelsu/Kbuild drivers/kernelsu/Makefile; do
+            if [ -f "$mf" ] && grep -q "^KSU_SRC" "$mf"; then
+              python3 "$KF/nova_version_patch.py" "$mf" "$NOVA_SHA" "$NOVA_BR" || exit 1
+            fi
+          done
           echo "  Nova 文件数: $(find drivers/kernelsu -name '*.c' -o -name '*.h' | wc -l)"
           echo "  Nova SUSFS 开关数: $(grep -c '^config KSU_SUSFS' drivers/kernelsu/Kconfig)"
           if [ "${{ inputs.force_kpm }}" = "true" ]; then
