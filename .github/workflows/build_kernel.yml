@@ -32,6 +32,11 @@ on:
         type: boolean
         required: false
         default: false
+      force_kpm:
+        description: 强制启用 KPM（去掉 Nova 的 5.10 版本门槛，5.4 上属实验性）
+        type: boolean
+        required: false
+        default: true
       stable_target:
         description: stable 升级目标版本（如 302；填 0 或留空则跳过升级）
         required: false
@@ -160,6 +165,13 @@ jobs:
           cp -a "$NOVA_SRC/kernel/." drivers/kernelsu/
           echo "  Nova 文件数: $(find drivers/kernelsu -name '*.c' -o -name '*.h' | wc -l)"
           echo "  Nova SUSFS 开关数: $(grep -c '^config KSU_SUSFS' drivers/kernelsu/Kconfig)"
+          if [ "${{ inputs.force_kpm }}" = "true" ]; then
+            if grep -q "LINUX_VERSION_CODE >= KERNEL_VERSION(5, 10, 0)" drivers/kernelsu/kernel_compat.h; then
+              sed -i 's/LINUX_VERSION_CODE >= KERNEL_VERSION(5, 10, 0)/LINUX_VERSION_CODE >= KERNEL_VERSION(5, 4, 0)/' drivers/kernelsu/kernel_compat.h
+              echo "  KPM 门槛已从 5.10 降到 5.4（实验性）"
+              grep -n -A1 "KERNEL_VERSION(5, 4, 0)" drivers/kernelsu/kernel_compat.h | head -3
+            fi
+          fi
           grep -m1 "VERSION_BASE" drivers/kernelsu/Makefile || true
           echo "=== 2) 清理 1.5.x 的 susfs_task_state 引用 ==="
           mapfile -t FILES < <(grep -rl "susfs_task_state" --include='*.c' --include='*.h' . 2>/dev/null || true)
@@ -191,7 +203,7 @@ jobs:
           DFC="arch/arm64/configs/${{ inputs.defconfig }}"
           if [ -f "$DFC" ]; then
             sed -i '/CONFIG_KSU_SUSFS/d' "$DFC"
-            OPTS="CONFIG_KSU=y CONFIG_KSU_MANUAL_SU=y CONFIG_KSU_SUSFS=y CONFIG_KSU_SUSFS_SUS_PATH=y CONFIG_KSU_SUSFS_SUS_MOUNT=y CONFIG_KSU_SUSFS_SUS_KSTAT=y CONFIG_KSU_SUSFS_SPOOF_UNAME=y CONFIG_KSU_SUSFS_ENABLE_LOG=y CONFIG_KSU_SUSFS_OPEN_REDIRECT=y CONFIG_KSU_SUSFS_SUS_MAP=y CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER=y"
+            OPTS="CONFIG_KSU=y CONFIG_KSU_MANUAL_SU=y CONFIG_KSU_SUSFS=y CONFIG_KSU_SUSFS_SUS_PATH=y CONFIG_KSU_SUSFS_SUS_MOUNT=y CONFIG_KSU_SUSFS_SUS_KSTAT=y CONFIG_KSU_SUSFS_SPOOF_UNAME=y CONFIG_KSU_SUSFS_ENABLE_LOG=y CONFIG_KSU_SUSFS_OPEN_REDIRECT=y CONFIG_KSU_SUSFS_SUS_MAP=y CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER=y CONFIG_KALLSYMS=y CONFIG_KALLSYMS_ALL=y CONFIG_KPM=y"
             for opt in $OPTS; do echo "$opt" >> "$DFC"; done
             echo "  defconfig 已追加 SUSFS 项"
           fi
@@ -366,9 +378,20 @@ jobs:
           mkdir -p "$MODDIR"
           find out -name '*.ko' -exec cp {} "$MODDIR/" \; 2>/dev/null || true
           echo "模块数量: $(ls "$MODDIR"/*.ko 2>/dev/null | wc -l)"
-          if [ -f "$GITHUB_WORKSPACE/kernel_files/fix_anykernel.py" ] && [ -f "$AK3/anykernel.sh" ]; then
-            python3 "$GITHUB_WORKSPACE/kernel_files/fix_anykernel.py" "$AK3/anykernel.sh" || exit 1
-            grep -nE "^BLOCK=|^\[ -e /dev/block|^IS_SLOT_DEVICE=|^device.name1=" "$AK3/anykernel.sh" || true
+          if [ -f "$AK3/anykernel.sh" ]; then
+            awk '{ if ($0 ~ /^BLOCK=/) { print "BLOCK=auto;"; print "[ -e /dev/block/bootdevice/by-name/boot ] && BLOCK=/dev/block/bootdevice/by-name/boot;"; print "[ -e /dev/block/by-name/boot ] && BLOCK=/dev/block/by-name/boot;"; next } if (index($0, "[ -e /dev/block") == 1) next; print }' "$AK3/anykernel.sh" > "$AK3/anykernel.sh.new" && mv "$AK3/anykernel.sh.new" "$AK3/anykernel.sh"
+            sed -i 's|^IS_SLOT_DEVICE=.*|IS_SLOT_DEVICE=0;|' "$AK3/anykernel.sh"
+            sed -i 's|^do.modules=.*|do.modules=1;|' "$AK3/anykernel.sh"
+            sed -i 's|^device.name1=.*|device.name1=odin;|' "$AK3/anykernel.sh"
+            echo "--- anykernel.sh 分区配置 ---"
+            grep -nE "^BLOCK=|^\[ -e /dev/block|^IS_SLOT_DEVICE=|^device.name1=|^do.modules=" "$AK3/anykernel.sh" || true
+            if ! grep -q "dev/block" "$AK3/anykernel.sh"; then
+              echo "ERROR: anykernel.sh 未包含分区路径，拒绝打包坏包"
+              exit 1
+            fi
+          else
+            echo "ERROR: anykernel.sh 不存在，无法打包"
+            exit 1
           fi
           mkdir -p "$GITHUB_WORKSPACE/artifacts"
           ( cd "$AK3" && zip -q -r "$GITHUB_WORKSPACE/artifacts/odin-ak3.zip" . -x '.git*' )
