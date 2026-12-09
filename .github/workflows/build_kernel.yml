@@ -246,6 +246,9 @@ jobs:
           fi
           # 新版 Nova 面向 5.10+，把 5.8+ 才有的 <linux/pgtable.h> 换成条件编译
           python3 "$KF/fix_nova_54.py" . || exit 1
+          # 只读扫描：一次性列出 Nova 里所有可能缺 5.4 API 的位置，
+          # 省掉「一轮编译只暴露一个错误」的来回
+          python3 "$KF/scan_nova_54.py" . || true
           # fsnotify 适配内联（不依赖 kernel_files 里的脚本版本）
           # 5.4 的 fsnotify_ops 没有 handle_inode_event（5.9 才有），老回调 handle_event
           # 多一个 iter_info、少一个 mark，只能包一层转调。三个坑：
