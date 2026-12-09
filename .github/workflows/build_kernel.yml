@@ -244,6 +244,8 @@ jobs:
           else
             echo "  WARN: 仓库根目录没有 uapi/"
           fi
+          # 新版 Nova 面向 5.10+，把 5.8+ 才有的 <linux/pgtable.h> 换成条件编译
+          python3 "$KF/fix_nova_54.py" . || exit 1
           # 版本戳：让 Kbuild 里的 KSU_VERSION 走它自己的算法
           # (30000 + RELEASE_COMMITS + 996)，只把 KSU_SRC 和 FULL 版本修正到 Nova 自己
           if [ -f drivers/kernelsu/Kbuild ]; then
