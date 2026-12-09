@@ -257,10 +257,16 @@ jobs:
             sed -i '/CONFIG_KSU_SUSFS/d' "$DFC"
             if [ "${{ inputs.apply_ksu }}" = "true" ]; then
               # CONFIG 项与"是否覆盖文件"解耦：树内已集成 SUSFS 时，文件不覆盖但开关照开
-              OPTS="CONFIG_KSU=y CONFIG_KSU_MANUAL_SU=y CONFIG_KALLSYMS=y CONFIG_KALLSYMS_ALL=y CONFIG_KPM=y CONFIG_KSU_SUSFS=y CONFIG_KSU_SUSFS_SUS_PATH=y CONFIG_KSU_SUSFS_SUS_MOUNT=y CONFIG_KSU_SUSFS_SUS_KSTAT=y CONFIG_KSU_SUSFS_SPOOF_UNAME=y CONFIG_KSU_SUSFS_ENABLE_LOG=y CONFIG_KSU_SUSFS_OPEN_REDIRECT=y CONFIG_KSU_SUSFS_SUS_MAP=y CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER=y"
-              echo "  SUSFS 编译项已追加（12 项）"
-              if [ "${{ inputs.apply_susfs }}" != "true" ]; then
-                echo "  apply_susfs=false：使用树内已集成的 SUSFS，不覆盖任何文件"
+              # KSU 基础项（任何情况都要）
+              OPTS="CONFIG_KSU=y CONFIG_KSU_MANUAL_SU=y CONFIG_KALLSYMS=y CONFIG_KALLSYMS_ALL=y CONFIG_KPM=y"
+              if [ "${{ inputs.apply_susfs }}" = "true" ]; then
+                # 只有真正覆盖了 SUSFS 2.4.0 源码时才开 SUSFS 编译开关。
+                # 树内 1.5.7 的 fs/susfs.c 缺 susfs_is_current_zygote_domain 实现，
+                # 开着 CONFIG_KSU_SUSFS 会在链接阶段报 undefined symbol。
+                OPTS="$OPTS CONFIG_KSU_SUSFS=y CONFIG_KSU_SUSFS_SUS_PATH=y CONFIG_KSU_SUSFS_SUS_MOUNT=y CONFIG_KSU_SUSFS_SUS_KSTAT=y CONFIG_KSU_SUSFS_SPOOF_UNAME=y CONFIG_KSU_SUSFS_ENABLE_LOG=y CONFIG_KSU_SUSFS_OPEN_REDIRECT=y CONFIG_KSU_SUSFS_SUS_MAP=y CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER=y"
+                echo "  SUSFS 编译项已追加（9 项，配合 2.4.0 源码）"
+              else
+                echo "  apply_susfs=false：不打开任何 CONFIG_KSU_SUSFS_*（树内实现不完整）"
               fi
             else
               OPTS=""
