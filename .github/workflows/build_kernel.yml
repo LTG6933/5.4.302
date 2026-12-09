@@ -15,6 +15,11 @@ on:
         description: defconfig 文件名（arch/arm64/configs 下）
         required: true
         default: gki_defconfig
+      use_tree_ksu:
+        description: 用树自带 KernelSU（不替换为 SukiSU-Nova，用于排查 Nova 兼容性）
+        type: boolean
+        required: false
+        default: false
       apply_ksu:
         description: 是否启用 KSU（关闭则 KSU/SUSFS 全部不编译，编出纯内核用于排查启动问题）
         type: boolean
@@ -133,6 +138,12 @@ jobs:
               echo "  覆盖 $f ($(grep -c susfs "$f") 处 susfs)"
             fi
           done
+          echo "=== 1a2) 补回 path_umount（5.10 特性，KernelSU-Next/Nova 依赖）==="
+          if [ -f "$KF/insert_path_umount.py" ]; then
+            python3 "$KF/insert_path_umount.py" . || exit 1
+          else
+            echo "  WARN: insert_path_umount.py 不在 kernel_files/，跳过"
+          fi
           echo "=== 1b) task_mmu.c 局部替换（树内已 backport mmap_lock，整份覆盖会炸）==="
           if [ -f "$KF/fix_task_mmu.py" ]; then
             python3 "$KF/fix_task_mmu.py" fs/proc/task_mmu.c || exit 1
@@ -177,6 +188,11 @@ jobs:
             done
           fi
           echo "=== 1d) 集成 SukiSU-Nova v3（替换 drivers/kernelsu）==="
+          if [ "${{ inputs.use_tree_ksu }}" = "true" ]; then
+            echo "  use_tree_ksu=true：保留树自带 KernelSU，不替换 Nova"
+            echo "  树内 KSU 文件数: $(find drivers/kernelsu -name '*.c' -o -name '*.h' 2>/dev/null | wc -l)"
+            grep -m1 "KSU_VERSION\|VERSION_BASE" drivers/kernelsu/Makefile 2>/dev/null || true
+          else
           NOVA_SRC="${RUNNER_TEMP}/nova-src"
           rm -rf "$NOVA_SRC"
           git clone --depth 1 -b builtin-new https://github.com/SukiSU-Nova/SukiSU-Nova.git "$NOVA_SRC" 2>&1 | tail -2
@@ -194,6 +210,7 @@ jobs:
             fi
           fi
           grep -m1 "VERSION_BASE" drivers/kernelsu/Makefile || true
+          fi
           echo "=== 3) 补 SUSFS Kconfig ==="
           if ! grep -q "^config KSU_SUSFS$" drivers/kernelsu/Kconfig; then
             cat "$KF/susfs_kconfig.txt" >> drivers/kernelsu/Kconfig
