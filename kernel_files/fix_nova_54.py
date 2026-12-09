@@ -61,6 +61,16 @@ static inline long strncpy_from_user_nofault(char *dst,
 #endif''' % V58
 
 SYMBOL_SHIMS = [
+    # TWA_RESUME/TWA_SIGNAL：5.9 把 task_work_add 的 bool 参数换成了枚举，
+    # 5.4 第三参就是 bool，true 表示回到用户态前执行，等价于 TWA_RESUME
+    ('TWA_RESUME',
+     '#define TWA_RESUME',
+     '''/* KSU_54_SHIM: TWA_RESUME */
+#if LINUX_VERSION_CODE < %d
+#ifndef TWA_RESUME
+#define TWA_RESUME	true
+#endif
+#endif''' % V58),
     ('__p4d_to_phys',
      '#define __p4d_to_phys',
      '''/* KSU_54_SHIM: __p4d_to_phys */
