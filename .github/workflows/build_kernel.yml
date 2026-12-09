@@ -15,23 +15,6 @@ on:
         description: defconfig 文件名（arch/arm64/configs 下）
         required: true
         default: gki_defconfig
-      clang_prebuilt_tag:
-        description: AOSP clang 预编译 tag
-        required: true
-        default: android-11.0.0_r48
-      clang_dirname:
-        description: clang 目录名
-        required: true
-        default: clang-r383902
-      build_target:
-        description: 编译目标（Image 最稳，Image.gz-dtb 会自动回退）
-        required: true
-        default: Image
-      repack_boot:
-        description: 是否用 repo 内 boot/boot.img 重打包 new-boot.img
-        type: boolean
-        required: false
-        default: false
       apply_ksu:
         description: 是否启用 KSU（关闭则 KSU/SUSFS 全部不编译，编出纯内核用于排查启动问题）
         type: boolean
@@ -48,11 +31,6 @@ on:
         default: '302'
       apply_susfs:
         description: 是否应用 SUSFS 2.4.0 移植补丁（树内已集成 SUSFS 时填 false）
-        type: boolean
-        required: false
-        default: false
-      apply_defconfig:
-        description: 是否执行 defconfig 追加项与校验（树自带 odin_defconfig 时填 false）
         type: boolean
         required: false
         default: false
@@ -93,12 +71,12 @@ jobs:
         run: |
           set -e
           git clone --depth 1 --filter=blob:none --sparse \
-            -b "${{ inputs.clang_prebuilt_tag }}" \
+            -b "android-11.0.0_r48" \
             https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86 clang
           cd clang
-          git sparse-checkout set "${{ inputs.clang_dirname }}"
-          echo "CLANG_BIN=$PWD/${{ inputs.clang_dirname }}/bin" >> "$GITHUB_ENV"
-          "$PWD/${{ inputs.clang_dirname }}/bin/clang" --version
+          git sparse-checkout set "clang-r383902"
+          echo "CLANG_BIN=$PWD/clang-r383902/bin" >> "$GITHUB_ENV"
+          "$PWD/clang-r383902/bin/clang" --version
 
       - name: Fetch kernel source
         run: |
@@ -111,6 +89,18 @@ jobs:
           if [ -x scripts/tools/clang-r383902b1/bin/clang ]; then
             echo "CLANG_BIN=$PWD/scripts/tools/clang-r383902b1/bin" >> "$GITHUB_ENV"
             echo "使用树内自带 clang-r383902b1"
+          fi
+
+      - name: Install custom defconfigs
+        run: |
+          # build repo 里的 arch/arm64/configs/* 复制进 clone 下来的 kernel 树
+          mkdir -p kernel/arch/arm64/configs
+          if [ -d "$GITHUB_WORKSPACE/arch/arm64/configs" ]; then
+            cp -fv "$GITHUB_WORKSPACE/arch/arm64/configs/"* kernel/arch/arm64/configs/ || true
+            echo "--- kernel 树里的自定义 defconfig ---"
+            ls -1 kernel/arch/arm64/configs/ | grep -E '^odin_' || echo "  (没有 odin_* 文件)"
+          else
+            echo "WARN: build repo 里没有 arch/arm64/configs 目录，将只用 kernel 树自带的 defconfig"
           fi
 
       - name: Upgrade to stable target (5.4.302)
@@ -224,7 +214,7 @@ jobs:
           fi
 
       - name: Apply defconfig and verify
-        if: ${{ inputs.apply_defconfig }}
+        if: false
         run: |
           set -e
           cd kernel
@@ -294,7 +284,7 @@ jobs:
           set -o pipefail
           cd kernel
           export PATH="$CLANG_BIN:$PATH"
-          TARGET="${{ inputs.build_target }}"
+          TARGET="Image"
           mkv() {
             make -j"$(nproc)" O=out ARCH=arm64 \
               CC="ccache clang" \
@@ -442,7 +432,7 @@ jobs:
           fi
 
       - name: Repack boot.img (optional)
-        if: ${{ inputs.repack_boot && hashFiles('boot/boot.img') != '' }}
+        if: false
         run: |
           set -e
           git clone --depth 1 https://android.googlesource.com/platform/system/tools/mkbootimg
