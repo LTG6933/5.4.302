@@ -56,6 +56,25 @@ static inline long strncpy_from_user_nofault(char *dst,
 #endif
 #endif''' % V58
 
+# 符号级回退：5.4 上不存在的函数/宏，就地补一个等价实现
+SYMBOL_SHIMS = [
+    # __p4d_to_phys：5.8+ 才在 4 级页表配置下无条件提供，5.4 的 3 级配置里没有。
+    # p4d 在 3 级下是 fold 的，p4d_val 等于 pgd_val，__pte_to_phys 去掉属性位即可。
+    ('__p4d_to_phys',
+     '#define __p4d_to_phys',
+     '''/* KSU_54_SHIM: __p4d_to_phys */
+#ifndef __p4d_to_phys
+#define __p4d_to_phys(p4d)	(p4d_val(p4d) & PTE_ADDR_MASK)
+#endif'''),
+    # copy_to_kernel_nofault：5.8 才有的封装，5.4 对应 probe_kernel_write
+    ('copy_to_kernel_nofault',
+     '#define copy_to_kernel_nofault',
+     '''/* KSU_54_SHIM: copy_to_kernel_nofault */
+#ifndef copy_to_kernel_nofault
+#define copy_to_kernel_nofault(dst, src, size)	probe_kernel_write(dst, src, size)
+#endif'''),
+]
+
 TARGET_DIRS = ('drivers/kernelsu',)
 EXTS = ('.c', '.h')
 
@@ -87,7 +106,11 @@ def insert_after_last_include(s, block, mark):
         elif t.startswith('#include') and depth == 0:
             last = i
     if last < 0:
-        return s, False
+        # 全文没有顶层 include（include 都包在条件块里）：
+        # 落到文件顶部，但要在 version.h 那两行之后
+        pos = 2 if VER_MARK in s else 0
+        out = lines[:pos] + [block] + lines[pos:]
+        return '\n'.join(out), True
     out = lines[:last + 1] + [block] + lines[last + 1:]
     return '\n'.join(out), True
 
@@ -133,11 +156,19 @@ def main():
                 n_shim += 1
                 need = True
 
+        for sym, decl, block in SYMBOL_SHIMS:
+            if sym in s and decl not in s:
+                s, added = insert_after_last_include(s, block, block.split('\n')[0])
+                if added:
+                    n_shim += 1
+                    need = True
+
         # 需要条件编译判断，就必须让 LINUX_VERSION_CODE 可见（只插一次）
         if need and VER_HDR not in s and VER_MARK not in s:
-            s, added = insert_before_first_include(s, VER_MARK + '\n' + VER_HDR)
-            if added:
-                n_ver += 1
+            # 必须放在文件最前：pgtable 的改写块本身就含 #if，
+            # 插在"第一个 include"之前会落进那个 #if 里面，判断就失效了
+            s = VER_MARK + '\n' + VER_HDR + '\n' + s
+            n_ver += 1
 
         if s != orig:
             io.open(path, 'w', encoding='utf-8', errors='surrogateescape').write(s)
