@@ -162,11 +162,14 @@ jobs:
             if [ -n "$LEFT" ]; then echo "仍有残留:"; echo "$LEFT"; exit 1; fi
             echo "全树已清空"
           fi
-          echo "=== 1e) 修正树内 5.10 回移植遗留的编译错误 ==="
+          echo "=== 1e) 补齐 5.10 特性 / 修正树内遗留 ==="
+          if [ -f "$KF/apply_510_backports.py" ]; then
+            python3 "$KF/apply_510_backports.py" . || exit 1
+          else
+            echo "  WARN: apply_510_backports.py 不在 kernel_files/，跳过"
+          fi
           if [ -f "$KF/fix_tree.py" ]; then
             python3 "$KF/fix_tree.py" . || exit 1
-          else
-            echo "  WARN: fix_tree.py 不在 kernel_files/，跳过"
           fi
           echo "=== 2) 清理 1.5.x 的 susfs_task_state 引用 ==="
           mapfile -t FILES < <(grep -rl "susfs_task_state" --include='*.c' --include='*.h' . 2>/dev/null || true)
