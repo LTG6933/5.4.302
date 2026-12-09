@@ -30,17 +30,19 @@ def fix_skmsg(root):
         print('  skmsg.c 已修正，跳过')
         return 0
 
+    target = 'psock->saved_destroy = prot->destroy;'
+    if target not in src:
+        # 纯 5.4 树没有 saved_destroy（那是 5.10 的字段），无需修补
+        print('  skmsg.c: 没有 saved_destroy（纯 5.4 树），跳过')
+        return 0
+
     m = re.search(r'(struct sk_psock \*sk_psock_init\(struct sock \*sk, int node\)\n\{\n)', src)
     if not m:
-        print('  ERROR: skmsg.c 里找不到 sk_psock_init() 函数头')
+        print('  ERROR: skmsg.c 里有 saved_destroy 但找不到 sk_psock_init() 函数头')
         return 1
     src = src[:m.end()] + '\tstruct proto *prot;\n' + src[m.end():]
 
-    target = 'psock->saved_destroy = prot->destroy;'
     i = src.find(target)
-    if i < 0:
-        print('  ERROR: skmsg.c 里找不到 saved_destroy 赋值')
-        return 1
     line_start = src.rfind('\n', 0, i) + 1
     indent = src[line_start:i]
     src = src[:line_start] + indent + 'prot = READ_ONCE(sk->sk_prot);\n' + src[line_start:]
