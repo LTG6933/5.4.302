@@ -44,6 +44,11 @@ on:
         type: boolean
         required: false
         default: true
+      susfs_files:
+        description: '只覆盖这些 SUSFS 文件（逗号分隔，例：fs/susfs.c 或 fs/susfs.c,fs/namespace.c；留空=覆盖全部）'
+        required: false
+        type: string
+        default: ''
 
 jobs:
   build:
@@ -131,7 +136,15 @@ jobs:
           cp "$KF/include/linux/susfs_def.h" include/linux/susfs_def.h
           grep -m1 SUSFS_VERSION include/linux/susfs.h
           echo "  -- 覆盖只用 SUSFS 逻辑的文件 --"
-          for f in fs/notify/fdinfo.c fs/proc/fd.c fs/stat.c fs/statfs.c fs/namespace.c fs/proc_namespace.c fs/readdir.c; do
+          SFS="${{ inputs.susfs_files }}"
+          if [ -n "$SFS" ]; then
+            LIST=$(echo "$SFS" | tr ',' ' ')
+            echo "  (只覆盖指定的文件: $LIST)"
+          else
+            LIST="fs/notify/fdinfo.c fs/proc/fd.c fs/stat.c fs/statfs.c fs/namespace.c fs/proc_namespace.c fs/readdir.c"
+            echo "  (覆盖全部 7 个调用点文件)"
+          fi
+          for f in $LIST; do
             if [ -f "$KF/$f" ]; then
               mkdir -p "$(dirname "$f")"
               cp "$KF/$f" "$f"
@@ -139,7 +152,12 @@ jobs:
             fi
           done
           echo "=== 1a2) 补回 path_umount（5.10 特性，KernelSU-Next/Nova 依赖）==="
-          if [ -f "$KF/insert_path_umount.py" ]; then
+          NEED_PU=yes
+          if [ -n "${{ inputs.susfs_files }}" ] && ! echo ",${{ inputs.susfs_files }}," | grep -q ",fs/namespace.c,"; then
+            NEED_PU=no
+            echo "  未覆盖 fs/namespace.c，跳过 path_umount 补回"
+          fi
+          if [ "$NEED_PU" = "yes" ] && [ -f "$KF/insert_path_umount.py" ]; then
             python3 "$KF/insert_path_umount.py" . || exit 1
           else
             echo "  WARN: insert_path_umount.py 不在 kernel_files/，跳过"
@@ -161,15 +179,6 @@ jobs:
               fs mm kernel security drivers net ipc block 2>/dev/null | head -8 || true)
             if [ -n "$LEFT" ]; then echo "仍有残留:"; echo "$LEFT"; exit 1; fi
             echo "全树已清空"
-          fi
-          echo "=== 1e) 补齐 5.10 特性 / 修正树内遗留 ==="
-          if [ -f "$KF/apply_510_backports.py" ]; then
-            python3 "$KF/apply_510_backports.py" . || exit 1
-          else
-            echo "  WARN: apply_510_backports.py 不在 kernel_files/，跳过"
-          fi
-          if [ -f "$KF/fix_tree.py" ]; then
-            python3 "$KF/fix_tree.py" . || exit 1
           fi
           echo "=== 2) 清理 1.5.x 的 susfs_task_state 引用 ==="
           mapfile -t FILES < <(grep -rl "susfs_task_state" --include='*.c' --include='*.h' . 2>/dev/null || true)
@@ -196,6 +205,17 @@ jobs:
               if [ -f "$f" ]; then echo "    $f: $(grep -c susfs "$f") 处"; fi
             done
           fi
+          # 1e 必须无条件执行：Nova 的 ksud 需要 SELinux 放行（init exec su），
+          # 且新 KSU 依赖 seccomp.filter_count；这些与是否覆盖 SUSFS 无关。
+          echo "=== 1e) 补齐 5.10 特性 / 修正树内遗留 ==="
+          if [ -f "$KF/apply_510_backports.py" ]; then
+            python3 "$KF/apply_510_backports.py" . || exit 1
+          else
+            echo "  WARN: apply_510_backports.py 不在 kernel_files/，跳过"
+          fi
+          if [ -f "$KF/fix_tree.py" ]; then
+            python3 "$KF/fix_tree.py" . || exit 1
+          fi
           echo "=== 1d) 集成 SukiSU-Nova v3（替换 drivers/kernelsu）==="
           if [ "${{ inputs.use_tree_ksu }}" = "true" ]; then
             echo "  use_tree_ksu=true：保留树自带 KernelSU，不替换 Nova"
@@ -204,11 +224,26 @@ jobs:
           else
           NOVA_SRC="${RUNNER_TEMP}/nova-src"
           rm -rf "$NOVA_SRC"
-          git clone --depth 1 -b builtin-new https://github.com/SukiSU-Nova/SukiSU-Nova.git "$NOVA_SRC" 2>&1 | tail -2
-          if [ ! -f "$NOVA_SRC/kernel/ksu.c" ]; then echo "Nova 克隆失败，kernel/ksu.c 不存在"; exit 1; fi
+          NOVA_REPO="https://git.zako.shirkneko.top:20004/shirkneko/SukiSU"
+          NOVA_BRANCH="main"
+          git clone --depth 1 -b "$NOVA_BRANCH" "$NOVA_REPO" "$NOVA_SRC" 2>&1 | tail -2
+          if [ ! -f "$NOVA_SRC/kernel/Kbuild" ] && [ ! -f "$NOVA_SRC/kernel/Makefile" ]; then
+            echo "Nova 克隆失败：kernel/Kbuild 和 kernel/Makefile 都不存在"; exit 1
+          fi
+          NOVA_SHA=$(git -C "$NOVA_SRC" rev-parse --short=8 HEAD)
+          NOVA_BR=$(git -C "$NOVA_SRC" rev-parse --abbrev-ref HEAD)
+          echo "  Nova 上游: $NOVA_SHA @ $NOVA_BR  ($NOVA_REPO)"
           rm -rf drivers/kernelsu
           mkdir -p drivers/kernelsu
           cp -a "$NOVA_SRC/kernel/." drivers/kernelsu/
+          # 版本戳：让 Kbuild 里的 KSU_VERSION 走它自己的算法
+          # (30000 + RELEASE_COMMITS + 996)，只把 KSU_SRC 和 FULL 版本修正到 Nova 自己
+          if [ -f drivers/kernelsu/Kbuild ]; then
+            python3 "$KF/nova_version_patch.py" drivers/kernelsu/Kbuild "$NOVA_SHA" "$NOVA_BR" || exit 1
+          fi
+          if [ -f drivers/kernelsu/Makefile ]; then
+            python3 "$KF/nova_version_patch.py" drivers/kernelsu/Makefile "$NOVA_SHA" "$NOVA_BR" || true
+          fi
           echo "  Nova 文件数: $(find drivers/kernelsu -name '*.c' -o -name '*.h' | wc -l)"
           echo "  Nova SUSFS 开关数: $(grep -c '^config KSU_SUSFS' drivers/kernelsu/Kconfig)"
           if [ "${{ inputs.force_kpm }}" = "true" ]; then
