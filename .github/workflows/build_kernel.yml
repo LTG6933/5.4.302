@@ -552,6 +552,17 @@ jobs:
             echo "  mtdoops 大小上限:"
             grep -n "define MTDOOPS_MAX_MTD_SIZE" drivers/mtd/mtdoops.c
           fi
+          # block2mtd 不实现 _panic_write，而 mtd_panic_write() 第一关就是
+          #   if (!mtd->_panic_write) return -EOPNOTSUPP;
+          # 于是 panic 时 mtdoops 一字节都写不进 mtd0（正常写路径只
+          # set_page_dirty()，靠 writeback 落盘，panic 时 writeback 已停）。
+          # 补一个用 submit_bio_wait() 的同步实现，绕开 writeback 落盘。
+          if [ -f "$KF/fix_block2mtd_panic.py" ]; then
+            python3 "$KF/fix_block2mtd_panic.py" drivers/mtd/devices/block2mtd.c || exit 1
+            grep -n "_panic_write" drivers/mtd/devices/block2mtd.c | head -3
+          else
+            echo "  WARN: fix_block2mtd_panic.py 不在 kernel_files/"
+          fi
 
       - name: Apply defconfig and verify
         if: false
