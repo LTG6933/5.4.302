@@ -184,7 +184,17 @@ jobs:
           if [ -f "$KF/fix_susfs_240_namei.py" ]; then
             python3 "$KF/fix_susfs_240_namei.py" fs/susfs.c || exit 1
           else
-            echo "WARN: 缺 fix_susfs_240_namei.py，namei.c 的 susfs_get_redirected_path 会链接失败"
+            echo "ERROR: 缺 fix_susfs_240_namei.py，namei.c 的 susfs_get_redirected_path 会链接失败"
+            exit 1
+          fi
+          # susfs_is_inode_sus_path 在 2.4.0 里没有 NULL / i_sb 检查，
+          # 而它在 vfs_getattr、filldir 这些路径上会被调到，
+          # inode 为 NULL 或 i_sb 未赋值时一次踩空就是 oops。
+          if [ -f "$KF/fix_susfs_inode_guard.py" ]; then
+            python3 "$KF/fix_susfs_inode_guard.py" fs/susfs.c || exit 1
+          else
+            echo "ERROR: 缺 fix_susfs_inode_guard.py，SUS_PATH 热路径没有空指针防御"
+            exit 1
           fi
           echo "  -- 覆盖只用 SUSFS 逻辑的文件 --"
           SFS="${{ inputs.susfs_files }}"
@@ -595,7 +605,8 @@ jobs:
             python3 "$KF/fix_block2mtd_panic.py" drivers/mtd/devices/block2mtd.c || exit 1
             grep -n "_panic_write" drivers/mtd/devices/block2mtd.c | head -3
           else
-            echo "  WARN: fix_block2mtd_panic.py 不在 kernel_files/"
+            echo "ERROR: fix_block2mtd_panic.py 不在 kernel_files/"
+            exit 1
           fi
 
           # === 把 panic_on_oops 钉死成只读 ===
@@ -609,7 +620,10 @@ jobs:
             python3 "$KF/fix_panic_on_oops.py" kernel/sysctl.c || exit 1
             grep -n -A5 '"panic_on_oops"' kernel/sysctl.c
           else
-            echo "  WARN: fix_panic_on_oops.py 不在 kernel_files/"
+            echo "ERROR: fix_panic_on_oops.py 不在 kernel_files/"
+            echo "       这个文件缺失时 init 会把 panic_on_oops 写成 1，"
+            echo "       oops 会被升级成 panic，崩溃日志一条都留不下。"
+            exit 1
           fi
 
           # 注意：不要把 MTD_DEFAULT_TIMEOUT 改小。
