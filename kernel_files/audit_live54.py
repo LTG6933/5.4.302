@@ -41,6 +41,9 @@ BAD = [
     ('__p4d_to_phys', r'\b__p4d_to_phys\b'),
     ('vdso_clock_mode', r'\bvdso_clock_mode\b'),
     ('fsnotify handle_inode_event', r'\.handle_inode_event\b'),
+    ('sidtab_search_entry(5.7+)', r'\bsidtab_search_entry\b'),
+    ('sidtab_sid2str_get/put(5.11+)', r'\bsidtab_sid2str_(get|put)\b'),
+    ('sidtab_str_cache(5.11+)', r'\bsidtab_str_cache\b'),
 ]
 
 SHIMMED = {
@@ -49,6 +52,8 @@ SHIMMED = {
     'linux/minmax.h', 'linux/pgtable.h', 'linux/pgtable_types.h',
     'SECCOMP_ARCH_NATIVE_NR', '__p4d_to_phys', 'vdso_clock_mode',
     'fsnotify handle_inode_event',
+    'sidtab_search_entry(5.7+)',
+    'sidtab_sid2str_get/put(5.11+)',
 }
 
 

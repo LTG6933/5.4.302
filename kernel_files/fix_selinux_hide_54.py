@@ -62,6 +62,28 @@ def main():
 
     done = []
 
+    # ---- 0. 补 ss 头 + 5.4 的 sidtab_search_entry 等价实现 ----
+    inc = '// security/selinux/include/security.h\n'
+    if 'KSU_54_SIDTAB' not in s and inc in s:
+        shim = ('// security/selinux/include/security.h\n'
+                '#if LINUX_VERSION_CODE < %d\n'
+                '/* KSU_54_SIDTAB: 5.4 的 sidtab/symtab 内部 API */\n'
+                '#include <ss/sidtab.h>\n'
+                '#include <ss/symtab.h>\n'
+                '/* 5.4/5.5 只有 sidtab_search()，它返回 &entry->context；\n'
+                ' * 5.7 才把 sidtab_search_entry() 拆出来，这里用 container_of 反推 */\n'
+                'static inline struct sidtab_entry *\n'
+                'ksu_54_sidtab_search_entry(struct sidtab *s, u32 sid)\n'
+                '{\n'
+                '    struct context *ctx = sidtab_search(s, sid);\n'
+                '\n'
+                '    return ctx ? container_of(ctx, struct sidtab_entry, context) : NULL;\n'
+                '}\n'
+                '#define sidtab_search_entry ksu_54_sidtab_search_entry\n'
+                '#endif\n' % V58)
+        s = s.replace(inc, shim, 1)
+        done.append('补 ss/sidtab.h + sidtab_search_entry 等价实现')
+
     # ---- 1. initialize_fake_status 整段条件化 ----
     sp = func_span(s, 'static void initialize_fake_status()')
     if sp:
@@ -113,6 +135,23 @@ def main():
         if old in s:
             s = s.replace(old, new)
             done.append('%s 走 5.4 视图' % var)
+
+    # ---- 4. sidtab_entry_to_string：5.4 没有 SID->string 缓存 ----
+    sp2 = func_span(s, 'static int sidtab_entry_to_string(struct policydb *p')
+    if sp2 and 'KSU_54_SID2STR' not in s:
+        body_open = s.find('{', sp2[0]) + 1
+        head = ('{\n'
+                '#if LINUX_VERSION_CODE < %d\n'
+                '    /* KSU_54_SID2STR: sidtab_str_cache 是 5.11 才有的，\n'
+                '     * 5.4 直接现算，语义与缓存命中时一致，只是少了加速 */\n'
+                '    return context_struct_to_string(p, &entry->context, scontext, scontext_len);\n'
+                '#else\n' % V58)
+        s = (s[:sp2[0]] + 'static int sidtab_entry_to_string(struct policydb *p, '
+             'struct sidtab *sidtab, struct sidtab_entry *entry,\n'
+             '                                  char **scontext, u32 *scontext_len)\n'
+             + head + s[body_open:sp2[1]]
+             + '\n#endif /* KSU_54_SID2STR */\n}' + s[sp2[1] + 1:])
+        done.append('sidtab_entry_to_string 走 5.4 无缓存路径')
 
     if done:
         io.open(p, 'w', encoding='utf-8').write(s)
