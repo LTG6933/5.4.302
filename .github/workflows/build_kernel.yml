@@ -237,10 +237,18 @@ jobs:
           mkdir -p drivers/kernelsu
           cp -a "$NOVA_SRC/kernel/." drivers/kernelsu/
           # 新版 Nova 把共享 uapi 放在仓库根目录的 uapi/，而 kernel/policy/allowlist.h
-          # 里写的是 #include "uapi/app_profile.h"，所以要把它一起带进 drivers/kernelsu
+          # 里写的是 #include "uapi/app_profile.h"，所以要把它一起带进 drivers/kernelsu。
+          #
+          # 另外 kernel/include/uapi 在上游是指向 ../../uapi 的符号链接，cp -a 到
+          # drivers/kernelsu 之后这条链指向 drivers/uapi（不存在），变成断链；而
+          # preinit 的 runner 是用 -I$(KSU_KERNEL_DIR)/include 编译的，它 #include
+          # "uapi/supercall.h" 正好走这条断链，于是报 uapi/supercall.h not found，
+          # 连带 runner.elf 不生成、blob.S 的 .incbin 也失败。这里把软链换成真实目录。
           if [ -d "$NOVA_SRC/uapi" ]; then
+            rm -f drivers/kernelsu/include/uapi
+            cp -a "$NOVA_SRC/uapi" drivers/kernelsu/include/uapi
             cp -a "$NOVA_SRC/uapi" drivers/kernelsu/uapi
-            echo "  已带上 uapi/ ($(ls drivers/kernelsu/uapi | wc -l) 项)"
+            echo "  已带上 uapi/：include/$(ls drivers/kernelsu/include/uapi | wc -l) 项 + 根 $(ls drivers/kernelsu/uapi | wc -l) 项"
           else
             echo "  WARN: 仓库根目录没有 uapi/"
           fi
