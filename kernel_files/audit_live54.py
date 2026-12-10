@@ -44,6 +44,8 @@ BAD = [
     ('sidtab_search_entry(5.7+)', r'\bsidtab_search_entry\b'),
     ('sidtab_sid2str_get/put(5.11+)', r'\bsidtab_sid2str_(get|put)\b'),
     ('sidtab_str_cache(5.11+)', r'\bsidtab_str_cache\b'),
+    ('struct sidtab_entry(5.7+)', r'\bstruct\s+sidtab_entry\b'),
+    ('symtab_search 未声明', r'\bsymtab_search\b'),
 ]
 
 SHIMMED = {
@@ -54,6 +56,8 @@ SHIMMED = {
     'fsnotify handle_inode_event',
     'sidtab_search_entry(5.7+)',
     'sidtab_sid2str_get/put(5.11+)',
+    'struct sidtab_entry(5.7+)',
+    'symtab_search 未声明',
 }
 
 

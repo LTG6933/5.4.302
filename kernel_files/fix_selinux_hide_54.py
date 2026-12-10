@@ -17,6 +17,7 @@ import os
 import sys
 
 V58 = 329728
+V59 = 329984  # 5.9.0
 MARK = 'KSU_54_HIDE'
 
 
@@ -66,21 +67,30 @@ def main():
     inc = '// security/selinux/include/security.h\n'
     if 'KSU_54_SIDTAB' not in s and inc in s:
         shim = ('// security/selinux/include/security.h\n'
-                '#if LINUX_VERSION_CODE < %d\n'
-                '/* KSU_54_SIDTAB: 5.4 的 sidtab/symtab 内部 API */\n'
-                '#include <ss/sidtab.h>\n'
-                '#include <ss/symtab.h>\n'
-                '/* 5.4/5.5 只有 sidtab_search()，它返回 &entry->context；\n'
-                ' * 5.7 才把 sidtab_search_entry() 拆出来，这里用 container_of 反推 */\n'
-                'static inline struct sidtab_entry *\n'
-                'ksu_54_sidtab_search_entry(struct sidtab *s, u32 sid)\n'
-                '{\n'
-                '    struct context *ctx = sidtab_search(s, sid);\n'
+                '/* 先拿真实版本号：本文件原本没有 linux/version.h，\n'
+                ' * LINUX_VERSION_CODE 恒为 0（日志里那条 -Wundef 就是它） */\n'
+                '#include <linux/version.h>\n'
                 '\n'
-                '    return ctx ? container_of(ctx, struct sidtab_entry, context) : NULL;\n'
-                '}\n'
-                '#define sidtab_search_entry ksu_54_sidtab_search_entry\n'
-                '#endif\n' % V58)
+                '#if LINUX_VERSION_CODE < %d /* 5.9.0 */\n'
+                '/* KSU_54_SYMTAB: symtab_search / symtab_insert 是 5.9 才引入的，\n'
+                ' * 5.4 的 ss/symtab.c 里只有 symtab_init。做法与作者在\n'
+                ' * selinux/sepolicy.c 里的处理完全一致：直接转发到 hashtab。\n'
+                ' * 5.4 的 struct symtab 里 table 是 struct hashtab *（5.8 起才变成值）。 */\n'
+                '#include <ss/symtab.h>\n'
+                '#define symtab_search(s, name) hashtab_search((s)->table, name)\n'
+                '#define symtab_insert(s, name, datum) hashtab_insert((s)->table, name, datum)\n'
+                '#endif\n'
+                '\n'
+                '#if LINUX_VERSION_CODE < %d /* 5.8.0 */\n'
+                '/* KSU_54_SIDTAB: 5.4 的 sidtab 节点叫 struct sidtab_entry_leaf，\n'
+                ' * 里面只有 context；struct sidtab_entry 这个名字是 5.7 才改的。\n'
+                ' * 本文件只从 entry 取一次 context（&entry->context），\n'
+                ' * 而 sidtab_search() 在 5.4 返回的就是 struct context *，\n'
+                ' * 所以 5.4 上直接用 context 顶替 entry，不需要任何反推。 */\n'
+                '#include <ss/sidtab.h>\n'
+                '#define sidtab_entry context\n'
+                '#define sidtab_search_entry(s, sid) sidtab_search((s), (sid))\n'
+                '#endif\n' % (V59, V58))
         s = s.replace(inc, shim, 1)
         done.append('补 ss/sidtab.h + sidtab_search_entry 等价实现')
 
@@ -142,9 +152,9 @@ def main():
         body_open = s.find('{', sp2[0]) + 1
         head = ('{\n'
                 '#if LINUX_VERSION_CODE < %d\n'
-                '    /* KSU_54_SID2STR: sidtab_str_cache 是 5.11 才有的，\n'
-                '     * 5.4 直接现算，语义与缓存命中时一致，只是少了加速 */\n'
-                '    return context_struct_to_string(p, &entry->context, scontext, scontext_len);\n'
+                '    /* KSU_54_SID2STR: sidtab_str_cache 是 5.11 才有的，5.4 直接现算。\n'
+                '     * 5.4 上 entry 已被 #define 成 struct context *，所以要传 entry 本身。 */\n'
+                '    return context_struct_to_string(p, entry, scontext, scontext_len);\n'
                 '#else\n' % V58)
         s = (s[:sp2[0]] + 'static int sidtab_entry_to_string(struct policydb *p, '
              'struct sidtab *sidtab, struct sidtab_entry *entry,\n'

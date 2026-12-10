@@ -49,7 +49,9 @@ def func_span(src, sig, start=0):
 
 
 # ============================================================ 1. sepolicy.h
-POLICY_SHIM = '#if LINUX_VERSION_CODE < %d\n' % V58 + '''\
+POLICY_SHIM = ('#include <linux/version.h>\n'
+               '\n'
+               '#if LINUX_VERSION_CODE < %d\n' % V58) + '''\
 /* KSU_54_POLICY_SHIM: 5.8 把 sidtab / policydb / latest_granting 收进了
  * struct selinux_policy；5.4 这三个字段散在 selinux_state.ss（selinux_ss）里。
  * 为了复用同一套备份与 context 转换逻辑，这里给 5.4 一个等价视图。
