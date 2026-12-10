@@ -598,6 +598,27 @@ jobs:
             echo "  WARN: fix_block2mtd_panic.py 不在 kernel_files/"
           fi
 
+          # === 把 panic_on_oops 钉死成只读 ===
+          # 编译期 CONFIG_PANIC_ON_OOPS=not set，值是 0。但 Android 的 init 会往
+          #   /proc/sys/kernel/panic_on_oops 写 1
+          # 于是 SUSFS 的空指针解引用被升级成 panic，而 panic() 第 26 行就
+          #   local_irq_disable();  第 92 行 smp_send_stop();
+          # kmsg_dump 在整个关中断的上下文里执行，UFS 的完成中断永远不来，
+          # 什么日志都留不下。把 sysctl 的 mode 改成 0444，让 init 写不进去。
+          if [ -f "$KF/fix_panic_on_oops.py" ]; then
+            python3 "$KF/fix_panic_on_oops.py" kernel/sysctl.c || exit 1
+            grep -n -A5 '"panic_on_oops"' kernel/sysctl.c
+          else
+            echo "  WARN: fix_panic_on_oops.py 不在 kernel_files/"
+          fi
+
+          # 注意：不要把 MTD_DEFAULT_TIMEOUT 改小。
+          # block2mtd 的 add_device 里是
+          #   for (i = 0; IS_ERR(bdev) && i <= timeout; i++) { if (i) msleep(1000); ... }
+          # 而实测 mtdoops attach 在 3.163664 秒，说明 UFS 要 3 秒才 probe 完。
+          # timeout 降到 1 会让 block2mtd 直接放弃、mtd0 不存在、mtdoops 挂不上，
+          # 连 oops 那条已经验证过能落盘的通道都会一起失效。这里保持上游的 3 不动。
+
       - name: Apply defconfig and verify
         if: false
         run: |
