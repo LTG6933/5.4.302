@@ -1,0 +1,124 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""fix_selinux_hide_54.py —— 适配 feature/selinux_hide.c 到 5.4。
+
+这棵 5.4 内核的 struct selinux_state 里没有 status_page / status_lock
+（安全状态页的 mmap 支持没编进来），所以「伪造 status 页」那套机制在 5.4
+上取不到原始页，这里让它在 5.4 上直接跳过并打日志。
+
+其余 selinux_hide 功能（用 backup_sepolicy 做 context 转换）不受影响，
+因为 struct selinux_policy 已由 fix_selinux_54.py 在 5.4 上补齐了视图。
+
+用法: fix_selinux_hide_54.py <kernel_root>
+"""
+
+import io
+import os
+import sys
+
+V58 = 329728
+MARK = 'KSU_54_HIDE'
+
+
+def func_span(src, sig, start=0):
+    pos = start
+    while True:
+        a = src.find(sig, pos)
+        if a < 0:
+            return None
+        j = src.find('{', a)
+        semi = src.find(';', a)
+        if j < 0:
+            return None
+        if 0 <= semi < j:
+            pos = semi + 1
+            continue
+        break
+    ls = src.rfind('\n', 0, a) + 1
+    k = src.find('\n', a)
+    while True:
+        nl = src.find('\n', k + 1)
+        if nl < 0:
+            return None
+        if src[k + 1:nl].startswith('}'):
+            return (ls, nl)
+        k = nl
+
+
+def main():
+    if len(sys.argv) < 2:
+        print('用法: fix_selinux_hide_54.py <kernel_root>')
+        return 2
+    root = sys.argv[1]
+    p = os.path.join(root, 'drivers/kernelsu/feature/selinux_hide.c')
+    if not os.path.exists(p):
+        print('  WARN: selinux_hide.c 不存在')
+        return 0
+
+    s = io.open(p, encoding='utf-8').read()
+    if MARK in s:
+        print('  selinux_hide.c: 已有 5.4 改造，跳过')
+        return 0
+
+    done = []
+
+    # ---- 1. initialize_fake_status 整段条件化 ----
+    sp = func_span(s, 'static void initialize_fake_status()')
+    if sp:
+        body_open = s.find('{', sp[0]) + 1
+        head = ('{\n'
+                '#if LINUX_VERSION_CODE < %d\n'
+                '    /* KSU_54_HIDE: 这棵 5.4 内核的 struct selinux_state 没有\n'
+                '     * status_page / status_lock，拿不到原始 status 页，\n'
+                '     * 伪造页机制在 5.4 上不启用。其余 selinux_hide 功能照常。 */\n'
+                '    pr_info("initialize_fake_status: 5.4 without status_page, skip\\n");\n'
+                '#else\n' % V58)
+        s = (s[:sp[0]] + 'static void initialize_fake_status()\n' + head
+             + s[body_open:sp[1]]
+             + '\n#endif /* KSU_54_HIDE: fake status */\n}'
+             + s[sp[1] + 1:])
+        done.append('initialize_fake_status 在 5.4 上跳过')
+    else:
+        print('  WARN: 没定位到 initialize_fake_status')
+
+    # ---- 2. unhook 里对 status_lock 的加解锁同样条件化 ----
+    old = ('    mutex_lock(&selinux_state.status_lock);\n'
+           '    if (fake_status)\n'
+           '        __free_page(fake_status);\n'
+           '    fake_status = NULL;\n'
+           '    mutex_unlock(&selinux_state.status_lock);')
+    new = ('#if LINUX_VERSION_CODE >= %d\n'
+           '    mutex_lock(&selinux_state.status_lock);\n'
+           '#endif\n'
+           '    if (fake_status)\n'
+           '        __free_page(fake_status);\n'
+           '    fake_status = NULL;\n'
+           '#if LINUX_VERSION_CODE >= %d\n'
+           '    mutex_unlock(&selinux_state.status_lock);\n'
+           '#endif' % (V58, V58))
+    if old in s:
+        s = s.replace(old, new, 1)
+        done.append('unhook 的 status_lock 条件化')
+    else:
+        print('  WARN: unhook 的 status_lock 段没匹配到')
+
+    # ---- 3. rcu_dereference(selinux_state.policy) 在 5.4 上走视图 ----
+    for var in ('orig_policy', 'policy'):
+        old = '    %s = rcu_dereference(selinux_state.policy);' % var
+        new = ('#if LINUX_VERSION_CODE < %d\n'
+               '    %s = ksu_54_policy_view();\n'
+               '#else\n'
+               '    %s = rcu_dereference(selinux_state.policy);\n'
+               '#endif' % (V58, var, var))
+        if old in s:
+            s = s.replace(old, new)
+            done.append('%s 走 5.4 视图' % var)
+
+    if done:
+        io.open(p, 'w', encoding='utf-8').write(s)
+        print('  selinux_hide.c: %s' % '；'.join(done))
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())
