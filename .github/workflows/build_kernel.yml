@@ -44,6 +44,15 @@ on:
         type: boolean
         required: false
         default: true
+      susfs_profile:
+        description: 'SUSFS 分层（定位崩溃层用）：min=只开 SUS_PATH；path_kstat=路径+伪造stat；full=九项全开'
+        required: false
+        default: 'full'
+        type: choice
+        options:
+          - full
+          - path_kstat
+          - min
       susfs_files:
         description: '只覆盖这些 SUSFS 文件（逗号分隔，例：fs/susfs.c 或 fs/susfs.c,fs/namespace.c；留空=覆盖全部）'
         required: false
@@ -149,8 +158,20 @@ jobs:
             LIST=$(echo "$SFS" | tr ',' ' ')
             echo "  (只覆盖指定的文件: $LIST)"
           else
-            LIST="fs/notify/fdinfo.c fs/proc/fd.c fs/stat.c fs/statfs.c fs/namespace.c fs/proc_namespace.c fs/readdir.c"
-            echo "  (覆盖全部 7 个调用点文件)"
+            case "${{ inputs.susfs_profile }}" in
+              min)
+                LIST="fs/stat.c fs/readdir.c"
+                echo "  (profile=min → 只覆盖路径隐藏需要的 2 个文件)"
+                ;;
+              path_kstat)
+                LIST="fs/stat.c fs/readdir.c fs/namespace.c"
+                echo "  (profile=path_kstat → 覆盖路径/伪造 stat 需要的 3 个文件)"
+                ;;
+              *)
+                LIST="fs/notify/fdinfo.c fs/proc/fd.c fs/stat.c fs/statfs.c fs/namespace.c fs/proc_namespace.c fs/readdir.c"
+                echo "  (profile=full → 覆盖全部 7 个调用点文件)"
+                ;;
+            esac
           fi
           for f in $LIST; do
             if [ -f "$KF/$f" ]; then
@@ -444,8 +465,23 @@ jobs:
                 # 只有真正覆盖了 SUSFS 2.4.0 源码时才开 SUSFS 编译开关。
                 # 树内 1.5.7 的 fs/susfs.c 缺 susfs_is_current_zygote_domain 实现，
                 # 开着 CONFIG_KSU_SUSFS 会在链接阶段报 undefined symbol。
-                OPTS="$OPTS CONFIG_KSU_SUSFS=y CONFIG_KSU_SUSFS_SUS_PATH=y CONFIG_KSU_SUSFS_SUS_MOUNT=y CONFIG_KSU_SUSFS_SUS_KSTAT=y CONFIG_KSU_SUSFS_SPOOF_UNAME=y CONFIG_KSU_SUSFS_ENABLE_LOG=y CONFIG_KSU_SUSFS_OPEN_REDIRECT=y CONFIG_KSU_SUSFS_SUS_MAP=y CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER=y"
-                echo "  SUSFS 编译项已追加（9 项，配合 2.4.0 源码）"
+                SPROF="${{ inputs.susfs_profile }}"
+                # 基础项：内核内 SUSFS 本体 + 日志
+                OPTS="$OPTS CONFIG_KSU_SUSFS=y CONFIG_KSU_SUSFS_ENABLE_LOG=y"
+                case "$SPROF" in
+                  min)
+                    OPTS="$OPTS CONFIG_KSU_SUSFS_SUS_PATH=y"
+                    echo "  SUSFS 编译项：profile=min（只 SUS_PATH + 日志）"
+                    ;;
+                  path_kstat)
+                    OPTS="$OPTS CONFIG_KSU_SUSFS_SUS_PATH=y CONFIG_KSU_SUSFS_SUS_KSTAT=y CONFIG_KSU_SUSFS_OPEN_REDIRECT=y"
+                    echo "  SUSFS 编译项：profile=path_kstat（SUS_PATH + SUS_KSTAT + OPEN_REDIRECT + 日志）"
+                    ;;
+                  *)
+                    OPTS="$OPTS CONFIG_KSU_SUSFS_SUS_PATH=y CONFIG_KSU_SUSFS_SUS_MOUNT=y CONFIG_KSU_SUSFS_SUS_KSTAT=y CONFIG_KSU_SUSFS_SPOOF_UNAME=y CONFIG_KSU_SUSFS_OPEN_REDIRECT=y CONFIG_KSU_SUSFS_SUS_MAP=y CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER=y"
+                    echo "  SUSFS 编译项：profile=full（九项全开）"
+                    ;;
+                esac
               else
                 echo "  apply_susfs=false：不打开任何 CONFIG_KSU_SUSFS_*（树内实现不完整）"
               fi
@@ -454,7 +490,41 @@ jobs:
               echo "  apply_ksu=false：跳过 KSU/SUSFS 编译项，产出纯内核"
             fi
             for opt in $OPTS; do echo "$opt" >> "$DFC"; done
+            # profile 里明确不开的项，必须写 "# ... is not set"，否则 Kconfig 的
+            # default y 会把它们重新打开，等于分层没生效。
+            if [ "${{ inputs.apply_ksu }}" = "true" ] && [ "${{ inputs.apply_susfs }}" = "true" ]; then
+              case "${{ inputs.susfs_profile }}" in
+                min)
+                  for c in SUS_MOUNT SUS_KSTAT OPEN_REDIRECT SPOOF_UNAME SUS_MAP PRIORITY_UID_FILTER; do
+                    echo "# CONFIG_KSU_SUSFS_$c is not set" >> "$DFC"
+                  done
+                  ;;
+                path_kstat)
+                  for c in SUS_MOUNT SPOOF_UNAME SUS_MAP PRIORITY_UID_FILTER; do
+                    echo "# CONFIG_KSU_SUSFS_$c is not set" >> "$DFC"
+                  done
+                  ;;
+              esac
+              echo "  profile=${{ inputs.susfs_profile }} 的关闭项已写入"
+            fi
             echo "  defconfig 已追加 SUSFS 项"
+          fi
+          # 恢复厂商原本的 oops 分区日志链路（与 KSU/SUSFS 无关，任何情况都开）。
+          # 证据：cmdline 里本来就有
+          #   block2mtd.block2mtd=/dev/block/sda15,2097152
+          #   mtdoops.mtddev=0 mtdoops.record_size=2097152
+          #   printk.always_kmsg_dump=1
+          # 分区表里也有 oops -> /dev/block/sda15；
+          # 但 defconfig 写着 "# CONFIG_MTD is not set"，整个 MTD 子系统关着，
+          # 所以上面四个参数一直是空转，panic 日志无处可写（pstore 才是空的）。
+          # 打开后：panic/oops 日志写进 sda15，重启后能读回来——
+          # 这是这台机器唯一能跨重启保存崩溃栈的通道。
+          DFC2="arch/arm64/configs/${{ inputs.defconfig }}"
+          if [ -f "$DFC2" ]; then
+            sed -i '/^CONFIG_MTD=/d;/^CONFIG_MTD_BLOCK2MTD=/d;/^CONFIG_MTD_OOPS=/d;/^# CONFIG_MTD is not set/d' "$DFC2"
+            printf 'CONFIG_MTD=y\nCONFIG_MTD_BLOCK2MTD=y\nCONFIG_MTD_OOPS=y\n' >> "$DFC2"
+            echo "  已开启 MTD + block2mtd + mtdoops（oops 分区 /dev/sda15 日志链路）"
+            grep -nE '^CONFIG_MTD|^CONFIG_MTD_BLOCK2MTD|^CONFIG_MTD_OOPS' "$DFC2"
           fi
 
       - name: Apply defconfig and verify
@@ -597,6 +667,16 @@ jobs:
           if [ ! -d "$AK3" ]; then
             echo "树内未找到 $AK3，跳过 zip 打包"
             exit 0
+          fi
+          # 关掉 AK3 的设备名检查。这棵树写的是 device.name1=odin，而系统里
+          # ro.product.device 确实是 odin —— 但 AK3 是在 TWRP 里刷的，
+          # recovery 环境的 getprop 读的是 recovery 自己的属性（通常是编译
+          # 默认值，比如 msm 或空），跟 odin 比必然不匹配，于是刷到
+          # "Checking device..." 就 Unsupported device. Aborting... 退出。
+          # 内核本身跟机型无关，这道检查只防刷错机，这里关掉。
+          if [ -f "$AK3/anykernel.sh" ]; then
+            sed -i 's/^do\.devicecheck=1$/do.devicecheck=0/' "$AK3/anykernel.sh"
+            echo "AK3 设备检查: $(grep -m1 '^do\.devicecheck=' "$AK3/anykernel.sh")"
           fi
           echo "=== 编译模块 ==="
           make -j"$(nproc)" O=out ARCH=arm64 \
