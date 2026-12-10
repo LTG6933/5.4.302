@@ -525,6 +525,18 @@ jobs:
             echo "  已开启 MTD + block2mtd + mtdoops（oops 分区 /dev/sda15 日志链路）"
             grep -nE '^CONFIG_MTD|^CONFIG_MTD_BLOCK2MTD|^CONFIG_MTD_OOPS' "$DFC2"
           fi
+          # mtdoops 硬编码只接受 8MiB 以内的 MTD：
+          #   #define MTDOOPS_MAX_MTD_SIZE (8 * 1024 * 1024)
+          # 而 block2mtd 的 size 直接取整个块设备
+          #   dev->mtd.size = dev->blkdev->bd_inode->i_size & PAGE_MASK
+          # odin 的 oops 分区（/dev/block/sda15）是 16MiB，于是开机就报
+          #   mtdoops: mtd0 is too large (limit is 8 MiB)
+          # 直接绑定失败、一条日志都不写。把上限抬到 16MiB，让整块分区可用。
+          if [ -f drivers/mtd/mtdoops.c ]; then
+            sed -i 's|#define MTDOOPS_MAX_MTD_SIZE (8 \* 1024 \* 1024)|#define MTDOOPS_MAX_MTD_SIZE (16 * 1024 * 1024)|' drivers/mtd/mtdoops.c
+            echo "  mtdoops 大小上限:"
+            grep -n "define MTDOOPS_MAX_MTD_SIZE" drivers/mtd/mtdoops.c
+          fi
 
       - name: Apply defconfig and verify
         if: false
