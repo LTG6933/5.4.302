@@ -70,6 +70,9 @@ def main():
                 '/* 先拿真实版本号：本文件原本没有 linux/version.h，\n'
                 ' * LINUX_VERSION_CODE 恒为 0（日志里那条 -Wundef 就是它） */\n'
                 '#include <linux/version.h>\n'
+                '/* initialize_fake_status 要用 alloc_page / page_address；\n'
+                ' * 5.4 上这段以前被跳过所以没暴露，现在完整编译需要这两个头 */\n'
+                '#include <linux/mm.h>\n'
                 '\n'
                 '#if LINUX_VERSION_CODE < %d /* 5.9.0 */\n'
                 '/* KSU_54_SYMTAB: symtab_search / symtab_insert 是 5.9 才引入的，\n'
@@ -90,61 +93,56 @@ def main():
                 '#include <ss/sidtab.h>\n'
                 '#define sidtab_entry context\n'
                 '#define sidtab_search_entry(s, sid) sidtab_search((s), (sid))\n'
-                '#endif\n' % (V59, V58))
+                '#endif\n'
+                '\n'
+                '#if LINUX_VERSION_CODE < %d /* 5.8.0 */\n'
+                '/* KSU_54_STATUS: 5.8 把 status_page / status_lock 从\n'
+                ' * struct selinux_ss 提到了 struct selinux_state 顶层。\n'
+                ' * 这棵 5.4 的它们仍在 ss 里 —— security/selinux/ss/status.c\n'
+                ' * 里用的就是 state->ss->status_lock / status_page，所以路径要\n'
+                ' * 多走一层 ss->。字段本身都在，伪装 status 页可以完整工作。 */\n'
+                '#define KSU_SELINUX_STATUS_LOCK(state) ((state).ss->status_lock)\n'
+                '#define KSU_SELINUX_STATUS_PAGE(state) ((state).ss->status_page)\n'
+                '#else\n'
+                '#define KSU_SELINUX_STATUS_LOCK(state) ((state).status_lock)\n'
+                '#define KSU_SELINUX_STATUS_PAGE(state) ((state).status_page)\n'
+                '#endif\n' % (V59, V58, V58))
         s = s.replace(inc, shim, 1)
         done.append('补 ss/sidtab.h + sidtab_search_entry 等价实现')
 
-    # ---- 1. initialize_fake_status 整段条件化 ----
-    sp = func_span(s, 'static void initialize_fake_status()')
-    if sp:
-        body_open = s.find('{', sp[0]) + 1
-        head = ('{\n'
-                '#if LINUX_VERSION_CODE < %d\n'
-                '    /* KSU_54_HIDE: 这棵 5.4 内核的 struct selinux_state 没有\n'
-                '     * status_page / status_lock，拿不到原始 status 页，\n'
-                '     * 伪造页机制在 5.4 上不启用。其余 selinux_hide 功能照常。 */\n'
-                '    pr_info("initialize_fake_status: 5.4 without status_page, skip\\n");\n'
-                '#else\n' % V58)
-        s = (s[:sp[0]] + 'static void initialize_fake_status()\n' + head
-             + s[body_open:sp[1]]
-             + '\n#endif /* KSU_54_HIDE: fake status */\n}'
-             + s[sp[1] + 1:])
-        done.append('initialize_fake_status 在 5.4 上跳过')
+    # ---- 1. status_page / status_lock 走 5.4 的 ss-> 路径 ----
+    # 这棵 5.4 的 struct selinux_state 没有这两个字段，但 struct selinux_ss
+    # 里有完整的 status_page / status_lock（见 ss/status.c）。
+    # 之前是整段跳过 initialize_fake_status，那样伪装功能就没了；
+    # 现在改成多走一层 ss->，功能完整保留。
+    if '&KSU_SELINUX_STATUS_LOCK(selinux_state)' in s:
+        pass  # 已经改过
     else:
-        print('  WARN: 没定位到 initialize_fake_status')
-
-    # ---- 2. unhook 里对 status_lock 的加解锁同样条件化 ----
-    old = ('    mutex_lock(&selinux_state.status_lock);\n'
-           '    if (fake_status)\n'
-           '        __free_page(fake_status);\n'
-           '    fake_status = NULL;\n'
-           '    mutex_unlock(&selinux_state.status_lock);')
-    new = ('#if LINUX_VERSION_CODE >= %d\n'
-           '    mutex_lock(&selinux_state.status_lock);\n'
-           '#endif\n'
-           '    if (fake_status)\n'
-           '        __free_page(fake_status);\n'
-           '    fake_status = NULL;\n'
-           '#if LINUX_VERSION_CODE >= %d\n'
-           '    mutex_unlock(&selinux_state.status_lock);\n'
-           '#endif' % (V58, V58))
-    if old in s:
-        s = s.replace(old, new, 1)
-        done.append('unhook 的 status_lock 条件化')
-    else:
-        print('  WARN: unhook 的 status_lock 段没匹配到')
+        n_lock = s.count('&selinux_state.status_lock')
+        s = s.replace('&selinux_state.status_lock', '&KSU_SELINUX_STATUS_LOCK(selinux_state)')
+        n_page = s.count('selinux_state.status_page')
+        s = s.replace('selinux_state.status_page', 'KSU_SELINUX_STATUS_PAGE(selinux_state)')
+        if n_lock or n_page:
+            done.append('status_page/status_lock 走 5.4 的 ss-> 路径（%d+%d 处），'
+                        '伪装 status 页功能完整保留' % (n_lock, n_page))
+        else:
+            print('  WARN: 没找到 status_page/status_lock 引用')
 
     # ---- 3. rcu_dereference(selinux_state.policy) 在 5.4 上走视图 ----
     for var in ('orig_policy', 'policy'):
+        tag = 'KSU_54_POLICY_VIEW_%s' % var
+        if tag in s:
+            continue
         old = '    %s = rcu_dereference(selinux_state.policy);' % var
-        new = ('#if LINUX_VERSION_CODE < %d\n'
+        if old not in s:
+            continue
+        new = ('#if LINUX_VERSION_CODE < %d /* %s */\n'
                '    %s = ksu_54_policy_view();\n'
                '#else\n'
                '    %s = rcu_dereference(selinux_state.policy);\n'
-               '#endif' % (V58, var, var))
-        if old in s:
-            s = s.replace(old, new)
-            done.append('%s 走 5.4 视图' % var)
+               '#endif' % (V58, tag, var, var))
+        s = s.replace(old, new, 1)
+        done.append('%s 走 5.4 视图' % var)
 
     # ---- 4. sidtab_entry_to_string：5.4 没有 SID->string 缓存 ----
     sp2 = func_span(s, 'static int sidtab_entry_to_string(struct policydb *p')
