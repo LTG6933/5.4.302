@@ -33,8 +33,25 @@ TARGETS = [
     ('drivers/kernelsu/selinux/sepolicy.h', 'sepolicy.h',
      ['LINUX_VERSION_CODE >= KERNEL_VERSION(5, 10, 0)']),
     ('drivers/kernelsu/selinux/sepolicy.c', 'sepolicy.c',
-     ['LINUX_VERSION_CODE >= KERNEL_VERSION(5, 8, 0)']),
+     ['@@guard:ksu_destroy_sepolicy@@']),
 ]
+
+
+GUARD_510 = '#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 10, 0)'
+
+
+def has_guard_before(s, fn_name, span=600):
+    """fn_name 的定义前 span 个字符内有没有 5.10 守卫。
+
+    shirkneko 版 sepolicy.c 里 ksu_dup_sepolicy 直接裸定义，
+    5.4 编到时 struct selinux_policy 是 incomplete。上游把整段包进了
+    #if >= 5.10，所以必须按「定义前有没有守卫」判断，而不是按文件里
+    有没有出现过 5.8 标记（那个 shirkneko 版也有）。
+    """
+    i = s.find(fn_name + '(')
+    if i < 0:
+        return False
+    return GUARD_510 in s[max(0, i - span):i]
 
 
 def main():
@@ -61,14 +78,28 @@ def main():
             print('  WARN: 读不到 %s: %s' % (rel, e))
             continue
 
-        missing = [m for m in marks if m not in cur]
+        missing = []
+        for m in marks:
+            if m.startswith('@@guard:'):
+                fn = m[len('@@guard:'):-2]
+                if not has_guard_before(cur, fn):
+                    missing.append('%s 缺 5.10 守卫' % fn)
+            elif m not in cur:
+                missing.append(m)
         if not missing:
             print('  %s: 已含 5.4 分支，保持原样' % os.path.basename(rel))
             continue
 
         shutil.copyfile(src, dst)
         new = io.open(dst, encoding='utf-8', errors='surrogateescape').read()
-        lack = [m for m in marks if m not in new]
+        lack = []
+        for m in marks:
+            if m.startswith('@@guard:'):
+                fn = m[len('@@guard:'):-2]
+                if not has_guard_before(new, fn):
+                    lack.append(m)
+            elif m not in new:
+                lack.append(m)
         if lack:
             print('  WARN: 覆盖后 %s 仍缺 %s' % (rel, ', '.join(lack)))
         else:

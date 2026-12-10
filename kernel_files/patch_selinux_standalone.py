@@ -22,37 +22,33 @@ import sys
 MARK = '/* KSU_54_STANDALONE_INCLUDES */'
 
 BLOCK = MARK + '''
-#include <linux/version.h>
-#include <linux/types.h>
-#include <linux/kernel.h>
-#include <linux/slab.h>
-#include <linux/vmalloc.h>
-#include <linux/rcupdate.h>
-#include <linux/mutex.h>
-#include <linux/sched.h>
-#include <linux/delay.h>
-#include <linux/stop_machine.h>
-#include <linux/gfp.h>
-/* 这棵树的 5.4 有 struct selinux_state，policydb 在 ss 里。
- * 上游靠 kernel/Makefile 里的探测来定义这个宏，独立编译时没人给它，必须手动给，
- * 否则会走 !KSU_COMPAT_USE_SELINUX_STATE 分支去引用一个不存在的全局 policydb */
+/* 上游 kernel/ 是 unity build：ksu.c 依次 include kernel_includes.h、
+   内核 SELinux 头、uapi 头、kernel_compat.h，其它 .c 由 ksu.c 串起来编译，
+   所以它们自己一个 include 都不写。这棵树是每个 .c 独立编译（能看到逐个
+   rules.o / sepolicy.o），这里照同样的顺序把入口补上，兼容层就全在了：
+     kernel_includes.h  → C23 兼容（nullptr/constexpr/auto）
+     kernel_compat.h    → 654 行 5.x 兼容宏
+                          （copy_from_user_nofault、strncpy_from_user_nofault、
+                           TWA_RESUME、strscpy_pad、path_mount ...） */
+#ifndef KSU_COMPAT_USE_SELINUX_STATE
 #define KSU_COMPAT_USE_SELINUX_STATE 1
-/* 照上游 ksu.c 的顺序带内核 SELinux 头：这三个 policyload 通知函数
- * 在这个 vendor 的 5.4 上已经 backport 了 selinux_state 参数，
- * 所以不能自己写 extern 声明，否则签名冲突 */
+#endif
+#include "../kernel_includes.h"
 #include <security.h>
+#include <avc_ss.h>
 #include <objsec.h>
 #include <ss/services.h>
 #include <ss/symtab.h>
 #include <xfrm.h>
 #include <avc.h>
 @@UAPI_INCLUDE@@
+#include "../kernel_compat.h"
 #include "selinux.h"
 #include "sepolicy.h"
 #include "ss/policydb.h"
 
-/* 上游用它记录「已经应用过哪些 sepolicy 命令」，这个版本没有该实现。
- * 规则本身已经写进 policydb 了，缺这个只影响命令记录，给个空实现 */
+/* 上游只有调用、没有定义（这个分支里缺），给个空实现：
+ * 它的作用是记录「已应用过哪些 sepolicy 命令」，规则本身已经写进 policydb 了 */
 #ifndef ksu_add_shit_to_list
 static inline void ksu_add_shit_to_list(u32 cmd, const char **args)
 {
