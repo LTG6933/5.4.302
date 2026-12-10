@@ -135,6 +135,14 @@ jobs:
           cp "$KF/include/linux/susfs.h" include/linux/susfs.h
           cp "$KF/include/linux/susfs_def.h" include/linux/susfs_def.h
           grep -m1 SUSFS_VERSION include/linux/susfs.h
+          # 2.4.0 删掉了 susfs_get_redirected_path，但树内 fs/namei.c 仍是 1.5.x 写法
+          # 会调它（在 do_filp_open 里）。不补就链接报 undefined symbol。
+          # 这里按 1.5.x 语义补一个同名函数，避免整体替换 namei.c 丢掉小米改动。
+          if [ -f "$KF/fix_susfs_240_namei.py" ]; then
+            python3 "$KF/fix_susfs_240_namei.py" fs/susfs.c || exit 1
+          else
+            echo "WARN: 缺 fix_susfs_240_namei.py，namei.c 的 susfs_get_redirected_path 会链接失败"
+          fi
           echo "  -- 覆盖只用 SUSFS 逻辑的文件 --"
           SFS="${{ inputs.susfs_files }}"
           if [ -n "$SFS" ]; then
