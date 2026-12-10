@@ -279,6 +279,14 @@ jobs:
           #                           do_mount（非 static）+ set_fs(KERNEL_DS)
           #   seccomp_filter_release  5.9 才有，这棵树的等价物是 put_seccomp_filter
           python3 "$KF/fix_link_54.py" . || exit 1
+          # SUSFS 2.4.0 的调用点会 extern 引用 KSU 侧三个符号，Nova 新版没有：
+          #   ksu_is_init_rc_hook_enabled  vmlinux.o:(__jump_table)
+          #   ksu_handle_vfs_fstat         vmlinux.o:(vfs_statx_fd)
+          #   susfs_is_current_ksu_domain  vmlinux.o:(vfs_create_mount)
+          # 这三个只在开了 SUSFS 时才会被引用，所以跟着 apply_susfs 走。
+          if [ "${{ inputs.apply_susfs }}" = "true" ]; then
+            python3 "$KF/fix_susfs_240_ksu_iface.py" . || exit 1
+          fi
           # 只读扫描：一次性列出 Nova 里所有可能缺 5.4 API 的位置，
           # 省掉「一轮编译只暴露一个错误」的来回
           python3 "$KF/scan_nova_54.py" . || true
