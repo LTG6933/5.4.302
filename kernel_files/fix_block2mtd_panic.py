@@ -89,9 +89,13 @@ static int block2mtd_panic_write(struct mtd_info *mtd, loff_t to, size_t len,
 		}
 		bio_set_dev(bio, dev->blkdev);
 		bio->bi_iter.bi_sector = sector;
-		/* 必须带 REQ_FUA：panic 之后设备马上重启，只写进 UFS
-		 * 的 cache 不算数，要让块层下发带 FUA 的写，落到闪存。 */
-		bio->bi_opf = REQ_OP_WRITE | REQ_FUA;
+		/* 这里刻意不带 REQ_FUA。
+		 * UFS 报 fua=1，REQ_FUA 本该随 DATA 直接下发，但实测 panic
+		 * 之后分区里一条新记录都没有，而代码层级全是成功的
+		 * （submit_bio 无返回值，bio 带错误完成也照样唤醒 wait）。
+		 * 先退到普通写，用来区分是「FUA 位被固件拒绝」还是
+		 * 「submit_bio 在 panic 上下文根本没提交」。 */
+		bio->bi_opf = REQ_OP_WRITE;
 		bio->bi_end_io = block2mtd_panic_end_io;
 		bio->bi_private = wait;
 		if (bio_add_page(bio, page, PAGE_SIZE, 0) != PAGE_SIZE) {
