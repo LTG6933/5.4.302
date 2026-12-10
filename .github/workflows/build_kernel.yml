@@ -264,6 +264,13 @@ jobs:
           python3 "$KF/fix_selinux_hide_54.py" . || exit 1
           # 新版 Nova 面向 5.10+，把 5.8+ 才有的 <linux/pgtable.h> 换成条件编译
           python3 "$KF/fix_nova_54.py" . || exit 1
+          # 链接期：这棵 5.4 的树跟主线 5.4 有两处不同，编译能过但链接会报
+          # undefined symbol ——
+          #   path_mount              这棵树 fs/namespace.c 里只有 path_umount
+          #                           （Nova 用它把 root mount 标成 private）→ 换成
+          #                           do_mount（非 static）+ set_fs(KERNEL_DS)
+          #   seccomp_filter_release  5.9 才有，这棵树的等价物是 put_seccomp_filter
+          python3 "$KF/fix_link_54.py" . || exit 1
           # 只读扫描：一次性列出 Nova 里所有可能缺 5.4 API 的位置，
           # 省掉「一轮编译只暴露一个错误」的来回
           python3 "$KF/scan_nova_54.py" . || true
