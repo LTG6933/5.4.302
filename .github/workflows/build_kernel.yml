@@ -158,20 +158,19 @@ jobs:
             LIST=$(echo "$SFS" | tr ',' ' ')
             echo "  (只覆盖指定的文件: $LIST)"
           else
-            case "${{ inputs.susfs_profile }}" in
-              min)
-                LIST="fs/stat.c fs/readdir.c"
-                echo "  (profile=min → 只覆盖路径隐藏需要的 2 个文件)"
-                ;;
-              path_kstat)
-                LIST="fs/stat.c fs/readdir.c fs/namespace.c"
-                echo "  (profile=path_kstat → 覆盖路径/伪造 stat 需要的 3 个文件)"
-                ;;
-              *)
-                LIST="fs/notify/fdinfo.c fs/proc/fd.c fs/stat.c fs/statfs.c fs/namespace.c fs/proc_namespace.c fs/readdir.c"
-                echo "  (profile=full → 覆盖全部 7 个调用点文件)"
-                ;;
-            esac
+            # 注意：这 7 个文件必须整组覆盖，不能按功能挑着覆盖。
+            # 树内这 7 个文件是 SUSFS 1.5.7 的全量改造版，用的是
+            # INODE_STATE_SUS_PATH / INODE_STATE_SUS_KSTAT /
+            # INODE_STATE_SUS_MOUNT / DEFAULT_SUS_MNT_ID 这些 1.5.7 的宏；
+            # 而 2.4.0 的 susfs_def.h 里这些宏一个都没有（改成了函数调用和
+            # DEFAULT_KSU_MNT_ID）。只覆盖一部分，剩下的文件就会带着未定义
+            # 的宏进编译器，或者被后面的残留扫描直接 exit 1。
+            #
+            # 分层放在 CONFIG 上做（SUS_PATH / SUS_KSTAT / SUS_MOUNT ...），
+            # 文件始终整组换成 2.4.0，关掉的 config 对应的钩子被 ifdef 排除，
+            # 等于没编进去。这样既能分层，又不会半新半旧。
+            LIST="fs/notify/fdinfo.c fs/proc/fd.c fs/stat.c fs/statfs.c fs/namespace.c fs/proc_namespace.c fs/readdir.c"
+            echo "  (覆盖全部 7 个调用点文件；功能分层由 susfs_profile 在 CONFIG 层控制)"
           fi
           for f in $LIST; do
             if [ -f "$KF/$f" ]; then
