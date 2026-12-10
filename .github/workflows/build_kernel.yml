@@ -248,6 +248,10 @@ jobs:
           # 5.4 没有 selinux_state.policy / policy_mutex，policydb 直接在 ss 里，
           # 上游把 handle_sepolicy 分成了 RCU 替换（>=5.10）和 stop_machine（<5.10）两套
           python3 "$KF/apply_nova_selinux.py" . "$KF/nova_selinux" || exit 1
+          # 5.7/5.9 把 SELinux 的 filename_trans 从哈希表换成了 rbtree+ebitmap，
+          # 5.4 上 filename_trans_key 没有定义、datum 也没有 stypes/next，
+          # 整段换成 5.4 的经典实现（hashtab + 单个 otype）
+          python3 "$KF/patch_selinux_filename_trans.py" . || exit 1
           # 上游 selinux/rules.c、sepolicy.c 是 unity build 写的，一个 include 都没有，
           # 而这棵树是每个 .c 独立编译，得把等价的头和 5.4 的 extern 声明补上
           python3 "$KF/patch_selinux_standalone.py" . || exit 1
