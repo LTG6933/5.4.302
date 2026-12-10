@@ -50,9 +50,20 @@ KSI_F = 'runtime/ksud_integration.c'
 SELINUX_IMPL = '''
 /* %s: SUSFS 2.4.0 的 fs/namespace.c 在 vfs_create_mount() 里 extern 引用它，
  * 用来判断当前进程是否处在 ksu domain（决定要不要绕开原生的 mnt_group_id 分配）。
- * Nova 里等价实现是 is_ksu_domain()。 */
+ *
+ * 关键：vfs_create_mount() 在 mount_root() 阶段就会被调用，那是启动极早期，
+ * SELinux 还没初始化。此时 cached_su_sid 还是 0，直接转发 is_ksu_domain()
+ * 会让 is_sid_match() 走 slow path：
+ *     if (__security_secid_to_secctx(tsec->sid, &ctx))
+ * 在 SELinux 策略库尚未载入时进这个函数，澎湃 OS4 的策略结构下会崩在启动
+ * 阶段（表现为第一屏动画后黑屏反复重启，连振动初始化都到不了）。
+ *
+ * cached_su_sid 非 0 才代表 SELinux 已初始化且 KSU 已经 cache 过 su 上下文，
+ * 所以先用它做门禁。 */
 bool susfs_is_current_ksu_domain(void)
 {
+\tif (!cached_su_sid)
+\t\treturn false;
 \treturn is_ksu_domain();
 }
 /* /%s */
