@@ -33,16 +33,20 @@ BLOCK = MARK + '''
 #include <linux/delay.h>
 #include <linux/stop_machine.h>
 #include <linux/gfp.h>
+/* 照上游 ksu.c 的顺序带内核 SELinux 头：这三个 policyload 通知函数
+ * 在这个 vendor 的 5.4 上已经 backport 了 selinux_state 参数，
+ * 所以不能自己写 extern 声明，否则签名冲突 */
+#include <security.h>
+#include <avc_ss.h>
+#include <objsec.h>
+#include <ss/services.h>
+#include <ss/symtab.h>
+#include <xfrm.h>
+#include <avc.h>
+#include "../include/uapi/selinux.h"
 #include "selinux.h"
 #include "sepolicy.h"
 #include "ss/policydb.h"
-
-#if LINUX_VERSION_CODE < 329728 /* < 5.8 */
-/* 5.4 的 policyload 通知函数签名不带 selinux_state 参数 */
-extern void selnl_notify_policyload(u32 seqno);
-extern void selinux_status_update_policyload(u32 seqno);
-extern void selinux_xfrm_notify_policyload(void);
-#endif
 '''
 
 TARGETS = [
