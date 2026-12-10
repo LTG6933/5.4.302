@@ -33,11 +33,14 @@ BLOCK = MARK + '''
 #include <linux/delay.h>
 #include <linux/stop_machine.h>
 #include <linux/gfp.h>
+/* 这棵树的 5.4 有 struct selinux_state，policydb 在 ss 里。
+ * 上游靠 kernel/Makefile 里的探测来定义这个宏，独立编译时没人给它，必须手动给，
+ * 否则会走 !KSU_COMPAT_USE_SELINUX_STATE 分支去引用一个不存在的全局 policydb */
+#define KSU_COMPAT_USE_SELINUX_STATE 1
 /* 照上游 ksu.c 的顺序带内核 SELinux 头：这三个 policyload 通知函数
  * 在这个 vendor 的 5.4 上已经 backport 了 selinux_state 参数，
  * 所以不能自己写 extern 声明，否则签名冲突 */
 #include <security.h>
-#include <avc_ss.h>
 #include <objsec.h>
 #include <ss/services.h>
 #include <ss/symtab.h>
@@ -47,6 +50,16 @@ BLOCK = MARK + '''
 #include "selinux.h"
 #include "sepolicy.h"
 #include "ss/policydb.h"
+
+/* 上游用它记录「已经应用过哪些 sepolicy 命令」，这个版本没有该实现。
+ * 规则本身已经写进 policydb 了，缺这个只影响命令记录，给个空实现 */
+#ifndef ksu_add_shit_to_list
+static inline void ksu_add_shit_to_list(u32 cmd, const char **args)
+{
+	(void)cmd;
+	(void)args;
+}
+#endif
 '''
 
 # uapi/selinux.h 的位置随 Nova 版本不同：
@@ -117,13 +130,26 @@ def main():
             print('  WARN: %s 不存在，跳过' % rel)
             continue
         s = io.open(p, encoding='utf-8', errors='surrogateescape').read()
+        name = os.path.basename(rel)
+        changed = False
+
+        # 上游源码里用了 C23 的 nullptr，内核按 gnu11/gnu17 编，它是个未定义标识符
+        if 'nullptr' in s:
+            cnt = s.count('nullptr')
+            s = s.replace('nullptr', 'NULL')
+            print('  %s: nullptr -> NULL（%d 处，C23 关键字）' % (name, cnt))
+            changed = True
+
         if MARK in s:
-            print('  %s: 已补过 include，跳过' % os.path.basename(rel))
-            continue
-        s = block + '\n' + s
-        io.open(p, 'w', encoding='utf-8', errors='surrogateescape').write(s)
-        print('  %s: 已补独立编译所需的 include 与 5.4 声明' % os.path.basename(rel))
-        n += 1
+            print('  %s: 已补过 include' % name)
+        else:
+            s = block + '\n' + s
+            print('  %s: 已补独立编译所需的 include 与 5.4 声明' % name)
+            changed = True
+
+        if changed:
+            io.open(p, 'w', encoding='utf-8', errors='surrogateescape').write(s)
+            n += 1
     if not n:
         print('  无需处理')
     return 0
