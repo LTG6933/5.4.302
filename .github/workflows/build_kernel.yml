@@ -89,11 +89,45 @@ jobs:
       - name: Fetch AOSP clang (sparse)
         run: |
           set -e
-          git clone --depth 1 --filter=blob:none --sparse \
-            -b "mirror-goog-llvm-r639965-release" \
-            https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86 clang
+          CLONE_URL="https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86"
+          CLONE_BRANCH="mirror-goog-llvm-r639965-release"
+          # android.googlesource.com 偶发断流：
+          #   error: N bytes of body are still expected
+          #   fetch-pack: unexpected disconnect while reading sideband packet
+          #   fatal: could not fetch ... from promisor remote
+          # 一次抖动就白等三十分钟，这里带指数退避重试。
+          ok=0
+          for i in 1 2 3 4; do
+            rm -rf clang
+            echo "=== 拉取 AOSP clang（第 $i 次）==="
+            if git clone --depth 1 --filter=blob:none --sparse \
+                 -b "$CLONE_BRANCH" "$CLONE_URL" clang; then
+              ok=1
+              break
+            fi
+            echo "克隆失败，$((i*20)) 秒后重试"
+            sleep $((i*20))
+          done
+          if [ "$ok" != "1" ]; then
+            echo "ERROR: clang 连续 4 次克隆失败"
+            exit 1
+          fi
           cd clang
-          git sparse-checkout set "clang-r596125"
+          # blob:none 是 promisor 模式，sparse-checkout 时才按需取 blob，
+          # 这一步同样会断，单独重试。
+          ok=0
+          for i in 1 2 3; do
+            if git sparse-checkout set "clang-r596125"; then
+              ok=1
+              break
+            fi
+            echo "sparse-checkout 失败，$((i*10)) 秒后重试"
+            sleep $((i*10))
+          done
+          if [ "$ok" != "1" ]; then
+            echo "ERROR: clang-r596125 sparse-checkout 连续 3 次失败"
+            exit 1
+          fi
           echo "CLANG_BIN=$PWD/clang-r596125/bin" >> "$GITHUB_ENV"
           "$PWD/clang-r596125/bin/clang" --version
 
