@@ -251,6 +251,9 @@ jobs:
           # 5.4 上 selinux_state.policy / policy_mutex / struct selinux_policy 都不存在。
           # 这一步把它分成 5.4（stop_machine 就地改 ss->policydb）和 5.8+（原实现）两套
           python3 "$KF/fix_selinux_54.py" . || exit 1
+          # selinux_hide.c 伪造 status 页那段要 selinux_state.status_page，
+          # 这棵 5.4 的 selinux_state 没这字段，5.4 上跳过该机制
+          python3 "$KF/fix_selinux_hide_54.py" . || exit 1
           # 新版 Nova 面向 5.10+，把 5.8+ 才有的 <linux/pgtable.h> 换成条件编译
           python3 "$KF/fix_nova_54.py" . || exit 1
           # 只读扫描：一次性列出 Nova 里所有可能缺 5.4 API 的位置，
