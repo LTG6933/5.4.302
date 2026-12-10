@@ -655,8 +655,16 @@ jobs:
               | grep -E "^(susfs_|ksu_|ksud)" | sort -u > artifacts/kernel.syms.txt || true
             echo "SUSFS/KSU 符号数: $(wc -l < artifacts/kernel.syms.txt)"
             echo "--- 关键符号 ---"
-            grep -E "^susfs_(is_inode_sus_path|add_sus_path|is_current_app_uid)$" artifacts/kernel.syms.txt || echo "WARN: 未找到 susfs_* 核心符号"
-            grep -E "^ksu_handle_execveat$" artifacts/kernel.syms.txt || echo "WARN: 未找到 ksu_handle_execveat"
+            # 只有开了 SUSFS 才可能有 susfs_* 符号，没开时不该报 WARN
+            if [ "${{ inputs.apply_susfs }}" = "true" ]; then
+              grep -E "^susfs_(is_inode_sus_path|add_sus_path|is_current_app_uid)$" artifacts/kernel.syms.txt \
+                || echo "WARN: 开了 SUSFS 但未找到 susfs_* 核心符号"
+            else
+              echo "（未启用 SUSFS，跳过 susfs_* 符号检查）"
+            fi
+            # 新版 Nova 把 ksu_handle_execveat 拆成了 _ksud 与 _sucompat 两个
+            grep -E "^ksu_handle_execveat(_ksud|_sucompat)?$" artifacts/kernel.syms.txt \
+              || echo "WARN: 未找到 ksu_handle_execveat*(KSU execve hook)"
           fi
 
       - name: Repack boot.img (optional)
