@@ -122,12 +122,25 @@ def patch_ksi(path):
     return s.rstrip('\n') + '\n' + KSI_IMPL, 'patched'
 
 
+def resolve_nova_root(root):
+    """参数既可以是内核根，也可以直接是 Nova 根（drivers/kernelsu）。
+
+    走 GitHub Actions 里跟别的 5.4 脚本一样的调用约定（传内核根），
+    但本地手工跑时常常直接指到 drivers/kernelsu，两种都接受。
+    """
+    cand = os.path.join(root, 'drivers', 'kernelsu')
+    if os.path.isdir(cand):
+        return cand
+    return root
+
+
 def main():
     if len(sys.argv) < 2:
-        print('用法: fix_susfs_240_ksu_iface.py <kernel_root>')
+        print('用法: fix_susfs_240_ksu_iface.py <kernel_root | drivers/kernelsu>')
         return 2
 
-    root = sys.argv[1]
+    root = resolve_nova_root(sys.argv[1])
+    print('  Nova 根: %s' % root)
     rc = 0
 
     for rel, fn in ((SELINUX_F, patch_selinux), (KSI_F, patch_ksi)):
