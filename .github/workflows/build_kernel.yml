@@ -132,7 +132,7 @@ jobs:
             echo "WARN: 未找到 apply_stable.sh，跳过 stable 升级"
           fi
 
-      - name: Apply SUSFS 2.4.0 (odin overlay)
+      - name: Apply SUSFS 2.4.0 (overlay + scan)
         run: |
           set -e
           cd kernel
@@ -233,6 +233,11 @@ jobs:
               if [ -f "$f" ]; then echo "    $f: $(grep -c susfs "$f") 处"; fi
             done
           fi
+      - name: Apply 5.10 backports and tree fixes
+        run: |
+          set -e
+          cd kernel
+          KF="$GITHUB_WORKSPACE/kernel_files"
           # 1e 必须无条件执行：Nova 的 ksud 需要 SELinux 放行（init exec su），
           # 且新 KSU 依赖 seccomp.filter_count；这些与是否覆盖 SUSFS 无关。
           echo "=== 1e) 补齐 5.10 特性 / 修正树内遗留 ==="
@@ -244,6 +249,11 @@ jobs:
           if [ -f "$KF/fix_tree.py" ]; then
             python3 "$KF/fix_tree.py" . || exit 1
           fi
+      - name: Integrate SukiSU-Nova
+        run: |
+          set -e
+          cd kernel
+          KF="$GITHUB_WORKSPACE/kernel_files"
           echo "=== 1d) 集成 SukiSU-Nova v3（替换 drivers/kernelsu）==="
           if [ "${{ inputs.use_tree_ksu }}" = "true" ]; then
             echo "  use_tree_ksu=true：保留树自带 KernelSU，不替换 Nova"
@@ -421,6 +431,11 @@ jobs:
           fi
           grep -m1 "VERSION_BASE" drivers/kernelsu/Makefile || true
           fi
+      - name: SUSFS Kconfig, defconfig, MTD and mtdoops
+        run: |
+          set -e
+          cd kernel
+          KF="$GITHUB_WORKSPACE/kernel_files"
           echo "=== 3) 补 SUSFS Kconfig ==="
           if ! grep -q "^config KSU_SUSFS$" drivers/kernelsu/Kconfig; then
             cat "$KF/susfs_kconfig.txt" >> drivers/kernelsu/Kconfig
