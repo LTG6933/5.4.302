@@ -36,18 +36,32 @@ PROTO_MARK = '/* KSU_54_SHIM: fsnotify 前向声明 */'
 WRAP_MARK = '/* KSU_54_SHIM: fsnotify inode_event 回退 */'
 
 REWRITES = [
+    # linux/minmax.h 是 5.11 才从 linux/kernel.h 拆出来的。
+    # 用 __has_include 探测比写死版本号稳，clang/gcc 都支持
+    ('#include <linux/minmax.h>',
+     '/* KSU_54_SHIM: minmax.h */\n'
+     '#if defined(__has_include)\n'
+     '#if __has_include(<linux/minmax.h>)\n'
+     '#include <linux/minmax.h>\n'
+     '#endif\n'
+     '#endif',
+     'KSU_54_SHIM: minmax.h'),
     ('#include <linux/pgtable.h>',
+     '/* KSU_54_SHIM: pgtable */\n'
      '#if LINUX_VERSION_CODE >= %d /* 5.8.0 */\n'
      '#include <linux/pgtable.h>\n'
      '#else\n'
      '#include <asm/pgtable.h>\n'
-     '#endif' % V58),
+     '#endif' % V58,
+     'KSU_54_SHIM: pgtable'),
     ('#include <linux/pgtable_types.h>',
+     '/* KSU_54_SHIM: pgtable_types */\n'
      '#if LINUX_VERSION_CODE >= %d /* 5.8.0 */\n'
      '#include <linux/pgtable_types.h>\n'
      '#else\n'
      '#include <asm/pgtable-types.h>\n'
-     '#endif' % V58),
+     '#endif' % V58,
+     'KSU_54_SHIM: pgtable_types'),
 ]
 
 SHIM = SHIM_MARK + '''
@@ -262,8 +276,8 @@ def main():
         rel = os.path.relpath(path, root).replace(os.sep, '/')
         need = False
 
-        for old, new in REWRITES:
-            if old in s and 'asm/pgtable' not in s:
+        for old, new, mark in REWRITES:
+            if old in s and mark not in s:
                 s = s.replace(old, new)
                 n_hdr += 1
                 need = True
