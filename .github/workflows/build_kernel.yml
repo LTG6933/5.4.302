@@ -370,15 +370,15 @@ jobs:
           if [ "${{ inputs.apply_ksu }}" = "true" ] && [ "${{ inputs.apply_susfs }}" = "true" ]; then
             python3 "$KF/fix_susfs_prctl_dispatch.py" . || exit 1
             # 三处必须都落地，少一处就是功能失效但不报错，所以逐个校验
-            grep -q "KSU_SUSFS_PRCTL_DISPATCH" kernel/hook/syscall_event_bridge.c \
+            grep -q "KSU_SUSFS_PRCTL_DISPATCH" drivers/kernelsu/hook/syscall_event_bridge.c \
               || { echo "ERROR: prctl 分发器没插进去"; exit 1; }
-            grep -q "ksu_hook_susfs_prctl" kernel/hook/syscall_event_bridge.h \
+            grep -q "ksu_hook_susfs_prctl" drivers/kernelsu/hook/syscall_event_bridge.h \
               || { echo "ERROR: 分发器声明没插进去"; exit 1; }
-            grep -qx "        susfs_init();" kernel/core/init.c \
+            grep -qx "        susfs_init();" drivers/kernelsu/core/init.c \
               || { echo "ERROR: susfs_init() 没被调用"; exit 1; }
-            grep -q "ksu_register_syscall_hook(__NR_prctl" kernel/core/init.c \
+            grep -q "ksu_register_syscall_hook(__NR_prctl" drivers/kernelsu/core/init.c \
               || { echo "ERROR: prctl 钩子没注册"; exit 1; }
-            grep -q "asm/unistd.h" kernel/core/init.c \
+            grep -q "asm/unistd.h" drivers/kernelsu/core/init.c \
               || { echo "ERROR: __NR_prctl 缺头文件"; exit 1; }
           fi
           # 内置加载（CONFIG_KSU=y，ksu_late_loaded 恒 false）下 cache_sid() 没有
@@ -389,11 +389,24 @@ jobs:
           # post-fs-data 时 policy 已加载，正好补缓存。
           if [ "${{ inputs.apply_ksu }}" = "true" ]; then
             python3 "$KF/fix_ksu_sid_cache.py" . || exit 1
-            grep -qx "    cache_sid();" kernel/runtime/boot_event.c \
+            grep -qx "    cache_sid();" drivers/kernelsu/runtime/boot_event.c \
               || { echo "ERROR: cache_sid() 没插进 on_post_fs_data"; exit 1; }
-            grep -qx "    setup_ksu_cred();" kernel/runtime/boot_event.c \
+            grep -qx "    setup_ksu_cred();" drivers/kernelsu/runtime/boot_event.c \
               || { echo "ERROR: setup_ksu_cred() 没插进 on_post_fs_data"; exit 1; }
-            echo "  SID 缓存：on_post_fs_data 已补齐"
+          fi
+          # KPM 的 C 宏 CONFIG_KPM 只在 ifdef KBUILD_EXTMOD 里定义，即只有把
+          # KSU 编成外部 .ko 才拿得到。我们是 CONFIG_KSU=y 编进 vmlinux，
+          # 于是 extension/kpm.c 的两个入口全落到 #else：
+          #   get 恒 0（界面显示不支持）
+          #   io  返回 -EOPNOTSUPP（ksud 报 os error 95）
+          # 补上宏之后 get 才会真的去探测 kernel-only bridge。
+          if [ "${{ inputs.apply_ksu }}" = "true" ]; then
+            python3 "$KF/fix_kpm_builtin_macro.py" . || exit 1
+            grep -q "KSU_KPM_BUILTIN_MACRO" drivers/kernelsu/Kbuild \
+              || { echo "ERROR: KPM 内置宏标记缺失"; exit 1; }
+            grep -c "DCONFIG_KPM=1" drivers/kernelsu/Kbuild | grep -qv "^0$" \
+              || { echo "ERROR: -DCONFIG_KPM=1 没写进去"; exit 1; }
+            echo "  KPM 内置宏已补"
           fi
           # 只读扫描：一次性列出 Nova 里所有可能缺 5.4 API 的位置，
           # 省掉「一轮编译只暴露一个错误」的来回
