@@ -335,7 +335,6 @@ jobs:
             echo "  如果连续多轮都断在同一处，把这段日志发出来，我改用备用源"
             exit 1
           fi
-          fi
           NOVA_SHA=$(git -C "$NOVA_SRC" rev-parse --short=8 HEAD)
           NOVA_BR=$(git -C "$NOVA_SRC" rev-parse --abbrev-ref HEAD)
           echo "  Nova 上游: $NOVA_SHA @ $NOVA_BR  ($NOVA_REPO)"
