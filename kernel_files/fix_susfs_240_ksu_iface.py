@@ -88,6 +88,14 @@ void ksu_handle_vfs_fstat(int fd, loff_t *kstat_size_ptr)
 {
 \tstruct file *file;
 
+\t/* ksu_cred 由 kernelsu_init 里 prepare_creds() 赋值，而 /init 起手就对
+\t * init.rc 做 fstat，那时 ksu_cred 还是 NULL。继续往下走会进
+\t * load_module_rc_once() 的 override_creds(ksu_cred)，等于把 NULL 交给
+\t * get_new_cred()，实测在 odin 上就是第一屏动画后黑屏反复重启。
+\t * cred 未就绪时直接返回：此时也没有可注入的 module rc。 */
+\tif (!ksu_cred)
+\t\treturn;
+
 \tif (!kstat_size_ptr)
 \t\treturn;
 
