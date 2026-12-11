@@ -608,21 +608,50 @@ jobs:
             echo "ERROR: fix_block2mtd_panic.py 不在 kernel_files/"
             exit 1
           fi
+          # mtdoops 的 dump_oops 是 module_param，bootloader 在 cmdline 末尾固定传
+          # mtdoops.dump_oops=0，而 boot.img 的 cmdline 被 prepare_cmdline 插在其前，
+          # 同一参数后者覆盖前者——所以 oops 这一整类 dump 永远被关掉。
+          # 实测：sda15 里只有历史的 WARN，SUSFS 崩了多次全无记录。
+          # 直接在源码里放开，不再依赖 cmdline。
+          if [ -f "$KF/fix_mtdoops_force_oops.py" ]; then
+            python3 "$KF/fix_mtdoops_force_oops.py" drivers/mtd/mtdoops.c || exit 1
+            if grep -q "KMSG_DUMP_OOPS && !dump_oops" drivers/mtd/mtdoops.c; then
+              echo "ERROR: mtdoops 的 dump_oops 拦截仍然存在"
+              exit 1
+            fi
+            echo "  已确认 mtdoops 无条件记录 oops"
+          else
+            echo "ERROR: fix_mtdoops_force_oops.py 不在 kernel_files/"
+            echo "       缺这个文件，oops 会被 bootloader 的 dump_oops=0 永久关闭，"
+            echo "       崩溃日志一条都抓不到。"
+            exit 1
+          fi
 
-          # === 把 panic_on_oops 钉死成只读 ===
+          # === 让进程态 oops 不升级成 panic ===
           # 编译期 CONFIG_PANIC_ON_OOPS=not set，值是 0。但 Android 的 init 会往
-          #   /proc/sys/kernel/panic_on_oops 写 1
+          #   /proc/sys/kernel/panic_on_oops 写 1（用户那台正常运行的 5.15 实测就是 1）
           # 于是 SUSFS 的空指针解引用被升级成 panic，而 panic() 第 26 行就
           #   local_irq_disable();  第 92 行 smp_send_stop();
           # kmsg_dump 在整个关中断的上下文里执行，UFS 的完成中断永远不来，
-          # 什么日志都留不下。把 sysctl 的 mode 改成 0444，让 init 写不进去。
-          if [ -f "$KF/fix_panic_on_oops.py" ]; then
-            python3 "$KF/fix_panic_on_oops.py" kernel/sysctl.c || exit 1
-            grep -n -A5 '"panic_on_oops"' kernel/sysctl.c
+          # 什么日志都留不下。
+          #
+          # 早先的做法是把 sysctl mode 改成 0444 挡 init 的写入。问题是 init 的
+          # write 会拿到 EACCES，它之后是记一行错继续还是卡住重启，没法验证——
+          # 因为验证要靠日志，而日志本身就是坏的。
+          #
+          # 改成动 die() 收尾那处判断：init 照常写 1，sysctl 行为完全正常，
+          # 只是内核在进程态 oops 时不 panic，走 make_task_dead(SIGSEGV)，
+          # 日志经 schedule_work 落盘。in_interrupt 那条 panic 保持原样。
+          if [ -f "$KF/fix_arm64_die_no_panic.py" ]; then
+            python3 "$KF/fix_arm64_die_no_panic.py" arch/arm64/kernel/traps.c || exit 1
+            if grep -q "if (panic_on_oops)" arch/arm64/kernel/traps.c; then
+              echo "ERROR: die() 里 panic_on_oops 判断仍然存在"
+              exit 1
+            fi
+            grep -n -B2 -A2 "Fatal exception in interrupt" arch/arm64/kernel/traps.c
           else
-            echo "ERROR: fix_panic_on_oops.py 不在 kernel_files/"
-            echo "       这个文件缺失时 init 会把 panic_on_oops 写成 1，"
-            echo "       oops 会被升级成 panic，崩溃日志一条都留不下。"
+            echo "ERROR: fix_arm64_die_no_panic.py 不在 kernel_files/"
+            echo "       缺这个文件，oops 会被升级成 panic，崩溃日志留不下。"
             exit 1
           fi
 
