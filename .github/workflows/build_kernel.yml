@@ -362,6 +362,39 @@ jobs:
           if [ "${{ inputs.apply_susfs }}" = "true" ]; then
             python3 "$KF/fix_susfs_240_ksu_iface.py" . || exit 1
           fi
+          # SUSFS 2.4.0 只提供 16 个处理函数，prctl 的 switch(cmd) 分发器在
+          # 老版 KernelSU 里。Nova 3.x 改成 LKM 模型后把这条通道整个去掉了，
+          # 后果是 ksud 的每条 susfs 命令都进不了内核，管理器判定「不支持」，
+          # 而且 susfs_init() 也没人调用（dmesg 看不到 initialized 那一行）。
+          # 这个脚本补三处：分发器、头文件声明、init 里注册 + susfs_init()。
+          if [ "${{ inputs.apply_ksu }}" = "true" ] && [ "${{ inputs.apply_susfs }}" = "true" ]; then
+            python3 "$KF/fix_susfs_prctl_dispatch.py" . || exit 1
+            # 三处必须都落地，少一处就是功能失效但不报错，所以逐个校验
+            grep -q "KSU_SUSFS_PRCTL_DISPATCH" kernel/hook/syscall_event_bridge.c \
+              || { echo "ERROR: prctl 分发器没插进去"; exit 1; }
+            grep -q "ksu_hook_susfs_prctl" kernel/hook/syscall_event_bridge.h \
+              || { echo "ERROR: 分发器声明没插进去"; exit 1; }
+            grep -qx "        susfs_init();" kernel/core/init.c \
+              || { echo "ERROR: susfs_init() 没被调用"; exit 1; }
+            grep -q "ksu_register_syscall_hook(__NR_prctl" kernel/core/init.c \
+              || { echo "ERROR: prctl 钩子没注册"; exit 1; }
+            grep -q "asm/unistd.h" kernel/core/init.c \
+              || { echo "ERROR: __NR_prctl 缺头文件"; exit 1; }
+          fi
+          # 内置加载（CONFIG_KSU=y，ksu_late_loaded 恒 false）下 cache_sid() 没有
+          # 调用点，setup_ksu_cred() 也只挂在 late 分支。结果 cached_su_sid 一直是 0，
+          # is_sid_match() 退化成 secid->context 字符串比较；一旦打开「隐藏 SELinux
+          # 修改」，那条转换链路被 hook 覆盖，is_ksu_domain() 判错，su 在 exec 阶段
+          # 被拒，管理器就报 Unable to create a shell!。
+          # post-fs-data 时 policy 已加载，正好补缓存。
+          if [ "${{ inputs.apply_ksu }}" = "true" ]; then
+            python3 "$KF/fix_ksu_sid_cache.py" . || exit 1
+            grep -qx "    cache_sid();" kernel/runtime/boot_event.c \
+              || { echo "ERROR: cache_sid() 没插进 on_post_fs_data"; exit 1; }
+            grep -qx "    setup_ksu_cred();" kernel/runtime/boot_event.c \
+              || { echo "ERROR: setup_ksu_cred() 没插进 on_post_fs_data"; exit 1; }
+            echo "  SID 缓存：on_post_fs_data 已补齐"
+          fi
           # 只读扫描：一次性列出 Nova 里所有可能缺 5.4 API 的位置，
           # 省掉「一轮编译只暴露一个错误」的来回
           python3 "$KF/scan_nova_54.py" . || true
