@@ -63,10 +63,62 @@ GUARD = (
     '\n'
 )
 
-GUARD_MARK = '\tif (unlikely(!inode || !inode->i_sb))\n'
+GUARD_MARK = 'vfs_getattr / filldir'
+KSTAT_MARK = 'show_map_vma 路径'
+
+FUNC_SIG_KSTAT = 'bool susfs_is_inode_sus_kstat(struct inode *inode, bool *out_is_fuse) {\n'
+
+KSTAT_OLD = '\tif (!inode)\n\t\treturn false;\n'
+KSTAT_NEW = (
+    '\t/* 防御：show_map_vma 路径上 inode 的 i_sb 可能尚未赋值，\n'
+    '\t * 原版直接解引用 s_magic。 */\n'
+    '\tif (unlikely(!inode || !inode->i_sb))\n'
+    '\t\treturn false;\n'
+)
 
 
-def patch(path):
+
+def patch_sus_path(s):
+    if GUARD_MARK in s:
+        return s, 'skip'
+
+    idx = s.find(FUNC_SIG)
+    if idx < 0:
+        return s, 'nosig'
+    if s.find(FUNC_SIG, idx + 1) >= 0:
+        return s, 'dup'
+
+    body_start = idx + len(FUNC_SIG)
+    if not s.startswith(ORIG_BLOCK, body_start):
+        return s, 'noanchor'
+
+    return s[:body_start] + GUARD + s[body_start + len(ORIG_BLOCK):], 'patched'
+
+
+def patch_kstat(s):
+    if KSTAT_MARK in s:
+        return s, 'skip'
+
+    idx = s.find(FUNC_SIG_KSTAT)
+    if idx < 0:
+        return s, 'nosig'
+    if s.find(FUNC_SIG_KSTAT, idx + 1) >= 0:
+        return s, 'dup'
+
+    # 只在这个函数体内找那三行，避免误伤别处同名的写法
+    j = s.find(KSTAT_OLD, idx)
+    if j < 0 or j > idx + 400:
+        return s, 'noanchor'
+
+    return s[:j] + KSTAT_NEW + s[j + len(KSTAT_OLD):], 'patched'
+
+
+def main():
+    if len(sys.argv) != 2:
+        print('用法: %s <path/to/fs/susfs.c>' % sys.argv[0])
+        return 2
+
+    path = sys.argv[1]
     try:
         with io.open(path, encoding='utf-8') as f:
             s = f.read()
@@ -77,38 +129,22 @@ def patch(path):
         print('ERROR: 读取 %s 失败: %s' % (path, e))
         return 1
 
-    if GUARD_MARK in s:
-        print('已打过: %s 里已有 inode/i_sb 防御' % path)
-        return 0
-
-    idx = s.find(FUNC_SIG)
-    if idx < 0:
-        print('ERROR: %s 里找不到 susfs_is_inode_sus_path 定义' % path)
-        return 1
-    if s.find(FUNC_SIG, idx + 1) >= 0:
-        print('ERROR: %s 里 susfs_is_inode_sus_path 出现多次，拒绝改写' % path)
+    s, st_path = patch_sus_path(s)
+    if st_path in ('nosig', 'dup', 'noanchor'):
+        print('ERROR: susfs_is_inode_sus_path 处理失败: %s' % st_path)
         return 1
 
-    body_start = idx + len(FUNC_SIG)
-    if not s.startswith(ORIG_BLOCK, body_start):
-        print('ERROR: 函数体开头和预期不一致，拒绝改写。实际内容：')
-        print(repr(s[body_start:body_start + 200]))
+    s, st_kstat = patch_kstat(s)
+    if st_kstat in ('nosig', 'dup', 'noanchor'):
+        print('ERROR: susfs_is_inode_sus_kstat 处理失败: %s' % st_kstat)
         return 1
-
-    s = s[:body_start] + GUARD + s[body_start + len(ORIG_BLOCK):]
 
     with io.open(path, 'w', encoding='utf-8') as f:
         f.write(s)
 
-    print('已给 susfs_is_inode_sus_path 加 inode/i_sb 防御: %s' % path)
+    print('susfs_is_inode_sus_path : %s' % st_path)
+    print('susfs_is_inode_sus_kstat: %s' % st_kstat)
     return 0
-
-
-def main():
-    if len(sys.argv) != 2:
-        print('用法: %s <path/to/fs/susfs.c>' % sys.argv[0])
-        return 2
-    return patch(sys.argv[1])
 
 
 if __name__ == '__main__':
