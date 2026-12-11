@@ -81,11 +81,21 @@ jobs:
 
       - name: Install dependencies
         run: |
-          sudo apt-get update
-          sudo apt-get install -y bc bison flex libssl-dev libelf-dev zip unzip rsync \
+          # runner 有 IPv6 但外网 IPv6 常不通，apt 对每个源都要等 IPv6 超时才回退，
+          # 源一多就拖成几十分钟（实测出现过 28 分 15 秒）。强制 IPv4 并给超时与重试。
+          APT_OPTS="-o Acquire::ForceIPv4=true -o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30"
+          t0=$(date +%s)
+          sudo apt-get $APT_OPTS update || echo "WARN: apt-get update 有源失败，继续"
+          echo "  apt update 完成，耗时 $(( $(date +%s) - t0 )) 秒"
+          t1=$(date +%s)
+          sudo apt-get $APT_OPTS install -y bc bison flex libssl-dev libelf-dev zip unzip rsync \
             device-tree-compiler lz4 cpio python3 perl ccache \
             gcc-aarch64-linux-gnu gcc-arm-linux-gnueabi \
-            dwarves pahole || true
+            dwarves pahole || echo "WARN: apt-get install 有包失败，继续"
+          echo "  apt install 完成，耗时 $(( $(date +%s) - t1 )) 秒"
+          for t in bc bison flex dtc lz4 cpio rsync ccache pahole aarch64-linux-gnu-gcc; do
+            command -v "$t" >/dev/null 2>&1 || echo "  WARN: 缺少 $t"
+          done
 
       - name: Fetch AOSP clang (sparse)
         run: |
