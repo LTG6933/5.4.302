@@ -175,10 +175,14 @@ int vfs_statx_fd(unsigned int fd, struct kstat *stat,
 	if (f.file) {
 		error = vfs_getattr(&f.file->f_path, stat,
 				    request_mask, query_flags);
-#ifdef CONFIG_KSU_SUSFS
-		if (static_branch_unlikely(&ksu_is_init_rc_hook_enabled))
-			ksu_handle_vfs_fstat(fd, &stat->size);
-#endif
+/*
+ * 移除 CONFIG_KSU_SUSFS 下的 ksu_handle_vfs_fstat 调用。
+ * 这个符号是 fix_susfs_240_ksu_iface.py 为过链接补的桩，内部会
+ * override_creds(ksu_cred) + load_module_rc_once()，而 ksu_cred 由
+ * kernelsu_init 里 prepare_creds() 才赋值。odin 实测 /init 起手就对
+ * init.rc 做 fstat，早于该赋值，桩在这里等于把未初始化的 cred 交给
+ * override_creds()。SUS_PATH 全部关掉后这层已无意义，回到原生路径。
+ */
 		fdput(f);
 	}
 	return error;
@@ -219,20 +223,13 @@ int vfs_statx(int dfd, const char __user *filename, int flags,
 		lookup_flags |= LOOKUP_EMPTY;
 
 retry:
-#ifdef CONFIG_KSU_SUSFS
-	{
-		struct filename *fname;
-
-		fname = getname_flags(filename, lookup_flags & (LOOKUP_FOLLOW | LOOKUP_EMPTY), NULL);
-		if (IS_ERR(fname))
-			return PTR_ERR(fname);
-
-		error = filename_lookup(dfd, fname, lookup_flags, &path, NULL);
-		putname(fname);
-	}
-#else
+/*
+ * 移除 CONFIG_KSU_SUSFS 下手写的 getname_flags + filename_lookup。
+ * 它把 5.4 原生的 user_path_at() 整个替换掉，而 SUS_PATH 已全部关闭，
+ * 这条替换路径不再有任何用途，只会在 /init 启动的 stat 风暴里多绕一层。
+ * 恢复原生调用。
+ */
 	error = user_path_at(dfd, filename, lookup_flags, &path);
-#endif
 	if (error)
 		goto out;
 
