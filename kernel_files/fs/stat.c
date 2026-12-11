@@ -175,14 +175,12 @@ int vfs_statx_fd(unsigned int fd, struct kstat *stat,
 	if (f.file) {
 		error = vfs_getattr(&f.file->f_path, stat,
 				    request_mask, query_flags);
-/*
- * 移除 CONFIG_KSU_SUSFS 下的 ksu_handle_vfs_fstat 调用。
- * 这个符号是 fix_susfs_240_ksu_iface.py 为过链接补的桩，内部会
- * override_creds(ksu_cred) + load_module_rc_once()，而 ksu_cred 由
- * kernelsu_init 里 prepare_creds() 才赋值。odin 实测 /init 起手就对
- * init.rc 做 fstat，早于该赋值，桩在这里等于把未初始化的 cred 交给
- * override_creds()。SUS_PATH 全部关掉后这层已无意义，回到原生路径。
- */
+#ifdef CONFIG_KSU_SUSFS
+		/* 桩已加 ksu_cred 守卫：cred 未就绪时直接返回，
+		 * 不会再把 NULL 交给 override_creds()。 */
+		if (static_branch_unlikely(&ksu_is_init_rc_hook_enabled))
+			ksu_handle_vfs_fstat(fd, &stat->size);
+#endif
 		fdput(f);
 	}
 	return error;
