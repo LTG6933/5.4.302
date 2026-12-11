@@ -45,7 +45,7 @@ on:
         required: false
         default: true
       susfs_profile:
-        description: 'SUSFS 分层（定位崩溃层用）：min=只开 SUS_PATH；path_kstat=路径+伪造stat；full=九项全开'
+        description: 'SUSFS 分层（定位崩溃层用）：none=只编 susfs.c 本体、所有钩子全关；min=只开 SUS_PATH；path_kstat=路径+伪造stat；full=九项全开'
         required: false
         default: 'full'
         type: choice
@@ -53,6 +53,7 @@ on:
           - full
           - path_kstat
           - min
+          - none
       susfs_files:
         description: '只覆盖这些 SUSFS 文件（逗号分隔，例：fs/susfs.c 或 fs/susfs.c,fs/namespace.c；留空=覆盖全部）'
         required: false
@@ -527,6 +528,13 @@ jobs:
                 # 基础项：内核内 SUSFS 本体 + 日志
                 OPTS="$OPTS CONFIG_KSU_SUSFS=y CONFIG_KSU_SUSFS_ENABLE_LOG=y"
                 case "$SPROF" in
+                  none)
+                    # 只编 susfs.c 本体，所有钩子（SUS_PATH 等）全关。
+                    # 7 个调用点文件仍覆盖 2.4.0 版，但它们里面的钩子都在
+                    # #ifdef CONFIG_KSU_SUSFS_SUS_PATH 里，关了就一个都不编。
+                    # 这是"钩子 vs 本体"的干净对照：能开机=钩子的问题。
+                    echo "  SUSFS 编译项：profile=none（只编本体，钩子全关）"
+                    ;;
                   min)
                     OPTS="$OPTS CONFIG_KSU_SUSFS_SUS_PATH=y"
                     echo "  SUSFS 编译项：profile=min（只 SUS_PATH + 日志）"
@@ -552,6 +560,11 @@ jobs:
             # default y 会把它们重新打开，等于分层没生效。
             if [ "${{ inputs.apply_ksu }}" = "true" ] && [ "${{ inputs.apply_susfs }}" = "true" ]; then
               case "${{ inputs.susfs_profile }}" in
+                none)
+                  for c in SUS_PATH SUS_MOUNT SUS_KSTAT OPEN_REDIRECT SPOOF_UNAME SUS_MAP PRIORITY_UID_FILTER; do
+                    echo "# CONFIG_KSU_SUSFS_$c is not set" >> "$DFC"
+                  done
+                  ;;
                 min)
                   for c in SUS_MOUNT SUS_KSTAT OPEN_REDIRECT SPOOF_UNAME SUS_MAP PRIORITY_UID_FILTER; do
                     echo "# CONFIG_KSU_SUSFS_$c is not set" >> "$DFC"
