@@ -380,6 +380,22 @@ jobs:
               || { echo "ERROR: prctl 钩子没注册"; exit 1; }
             grep -q "asm/unistd.h" drivers/kernelsu/core/init.c \
               || { echo "ERROR: __NR_prctl 缺头文件"; exit 1; }
+            echo "  SUSFS prctl 分发器：三处已就位"
+          fi
+          # susfs 扩展的 get 恒返回 0，管理器从那个字段读到的永远是「没有」。
+          # 而 2.4.0 的 susfs_init() 只做 INIT_WORK 和打日志，没有任何可查询
+          # 的内核状态。这里加 susfs_is_ready，让它与 dmesg 里
+          # "susfs is initialized! version: v2.4.0" 同源，不再是两套说法。
+          # 配置命令不走这条，仍由 prctl 分发器负责。
+          if [ "${{ inputs.apply_ksu }}" = "true" ] && [ "${{ inputs.apply_susfs }}" = "true" ]; then
+            python3 "$KF/fix_susfs_ready_flag.py" . || exit 1
+            grep -q "susfs_is_ready = true;" fs/susfs.c \
+              || { echo "ERROR: susfs_init 里没置 ready 标志"; exit 1; }
+            grep -q "extern bool susfs_is_ready;" include/linux/susfs.h \
+              || { echo "ERROR: susfs.h 缺 extern 声明"; exit 1; }
+            grep -q "susfs_is_ready ? 1 : 0" drivers/kernelsu/extension/susfs_extension.c \
+              || { echo "ERROR: 扩展 get 没改成返回真实状态"; exit 1; }
+            echo "  SUSFS ready 标志已就位"
           fi
           # 内置加载（CONFIG_KSU=y，ksu_late_loaded 恒 false）下 cache_sid() 没有
           # 调用点，setup_ksu_cred() 也只挂在 late 分支。结果 cached_su_sid 一直是 0，
@@ -393,6 +409,29 @@ jobs:
               || { echo "ERROR: cache_sid() 没插进 on_post_fs_data"; exit 1; }
             grep -qx "    setup_ksu_cred();" drivers/kernelsu/runtime/boot_event.c \
               || { echo "ERROR: setup_ksu_cred() 没插进 on_post_fs_data"; exit 1; }
+          fi
+          # selinux_hide 的 my_inode_setxattr 对 app（uid>=10000）不走原函数，
+          # 而是用 backup_sepolicy 重解析后打标签。系统启动期 init/vold 大量
+          # setxattr，此刻若已启用，/data/adb/ksud 与 term/bin/bash 会被贴上
+          # 错误上下文，表现为 exec("bash"): Permission denied、管理器建不出
+          # shell。运行中手动打开不坏，因为启动期标签早已落盘。
+          # feature 自动应用落在 post-fs-data 阶段，正好在启动期，所以重启必废。
+          # 这里把启用延到 boot_completed，对齐手动打开那一刻。
+          if [ "${{ inputs.apply_ksu }}" = "true" ]; then
+            python3 "$KF/fix_selinux_hide_defer.py" . || exit 1
+            grep -q "KSU_SELINUX_HIDE_DEFER" drivers/kernelsu/feature/selinux_hide.c \
+              || { echo "ERROR: 延后逻辑没插进去"; exit 1; }
+            grep -q "ksu_selinux_hide_handle_boot_completed" drivers/kernelsu/feature/selinux_hide.h \
+              || { echo "ERROR: 延后函数声明缺失"; exit 1; }
+            grep -q "runtime/ksud_boot.h" drivers/kernelsu/feature/selinux_hide.c \
+              || { echo "ERROR: ksu_boot_completed 缺头文件"; exit 1; }
+            A=$(grep -n "ksu_selinux_hide_handle_boot_completed();" drivers/kernelsu/runtime/boot_event.c | cut -d: -f1)
+            B=$(grep -n "ksu_selinux_hide_drop_backup_if_unused();" drivers/kernelsu/runtime/boot_event.c | cut -d: -f1)
+            if [ -z "$A" ] || [ -z "$B" ] || [ "$A" -ge "$B" ]; then
+              echo "ERROR: on_boot_completed 里调用顺序不对或缺失 (A=$A B=$B)"
+              exit 1
+            fi
+            echo "  selinux_hide 延后启用已就位（顺序 $A < $B）"
           fi
           # KPM 的 C 宏 CONFIG_KPM 只在 ifdef KBUILD_EXTMOD 里定义，即只有把
           # KSU 编成外部 .ko 才拿得到。我们是 CONFIG_KSU=y 编进 vmlinux，
