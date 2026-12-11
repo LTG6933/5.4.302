@@ -309,9 +309,32 @@ jobs:
           rm -rf "$NOVA_SRC"
           NOVA_REPO="https://git.zako.shirkneko.top:20004/shirkneko/SukiSU"
           NOVA_BRANCH="main"
-          git clone --depth 1 -b "$NOVA_BRANCH" "$NOVA_REPO" "$NOVA_SRC" 2>&1 | tail -2
-          if [ ! -f "$NOVA_SRC/kernel/Kbuild" ] && [ ! -f "$NOVA_SRC/kernel/Makefile" ]; then
-            echo "Nova 克隆失败：kernel/Kbuild 和 kernel/Makefile 都不存在"; exit 1
+          # 这个源是自建 Gitea，浅克隆偶发 early EOF / invalid index-pack output，
+          # 上一次就栽在这里（3 分 23 秒后断，整轮构建作废）。
+          # 三重加固：放大 postBuffer、放宽低速判定、失败自动重试三次。
+          git config --global http.postBuffer 524288000
+          git config --global http.lowSpeedLimit 1000
+          git config --global http.lowSpeedTime 300
+          git config --global core.compression 0
+          NOVA_OK=0
+          for _try in 1 2 3; do
+            rm -rf "$NOVA_SRC"
+            echo "=== Nova 克隆尝试 $_try/3 ==="
+            if git clone --depth 1 -b "$NOVA_BRANCH" "$NOVA_REPO" "$NOVA_SRC" 2>&1 | tail -3; then
+              if [ -f "$NOVA_SRC/kernel/Kbuild" ] || [ -f "$NOVA_SRC/kernel/Makefile" ]; then
+                NOVA_OK=1
+                break
+              fi
+            fi
+            echo "  第 $_try 次没成，$((_try * 10)) 秒后重试"
+            sleep $((_try * 10))
+          done
+          if [ "$NOVA_OK" != "1" ]; then
+            echo "Nova 克隆三次都失败，源: $NOVA_REPO"
+            echo "  这是网络传输问题，不是代码问题，重新跑一次通常就能过"
+            echo "  如果连续多轮都断在同一处，把这段日志发出来，我改用备用源"
+            exit 1
+          fi
           fi
           NOVA_SHA=$(git -C "$NOVA_SRC" rev-parse --short=8 HEAD)
           NOVA_BR=$(git -C "$NOVA_SRC" rev-parse --abbrev-ref HEAD)
