@@ -49,9 +49,9 @@ import sys
 
 MARK = 'KSU_SUSFS_PRCTL_DISPATCH'
 
-BRIDGE_C = 'kernel/hook/syscall_event_bridge.c'
-BRIDGE_H = 'kernel/hook/syscall_event_bridge.h'
-INIT_C = 'kernel/core/init.c'
+BRIDGE_C = 'drivers/kernelsu/hook/syscall_event_bridge.c'
+BRIDGE_H = 'drivers/kernelsu/hook/syscall_event_bridge.h'
+INIT_C = 'drivers/kernelsu/core/init.c'
 
 DISPATCH = r'''
 /* ==== KSU_SUSFS_PRCTL_DISPATCH ====

@@ -55,7 +55,7 @@ import os
 import sys
 
 MARK = 'KSU_SID_CACHE_FIX'
-BOOT_EVENT = 'kernel/runtime/boot_event.c'
+BOOT_EVENT = 'drivers/kernelsu/runtime/boot_event.c'
 
 INC = '#include "selinux/selinux.h" /* %s */\n' % MARK
 
