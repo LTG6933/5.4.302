@@ -895,7 +895,15 @@ jobs:
             if [ "${{ inputs.apply_ksu }}" = "true" ]; then
               # CONFIG 项与"是否覆盖文件"解耦：树内已集成 SUSFS 时，文件不覆盖但开关照开
               # KSU 基础项（任何情况都要）
+              # Nova 全功能：除日志外全部打开。
+              # KSU_NOPRINTK 是官方总静音开关，kernel_includes.h 里把
+              # pr_emerg/pr_alert/pr_crit/pr_err/pr_warn/pr_notice/pr_info/pr_debug/
+              # pr_devel/printk 全定义成 do { } while (0)，依赖 !KSU_DEBUG（默认 n）。
               OPTS="CONFIG_KSU=y CONFIG_KSU_MANUAL_SU=y CONFIG_KALLSYMS=y CONFIG_KALLSYMS_ALL=y CONFIG_KPM=y"
+              OPTS="$OPTS CONFIG_KSU_NOPRINTK=y CONFIG_KSU_FEATURE_ADBROOT=y"
+              OPTS="$OPTS CONFIG_KSU_HOSTSREDIRECT=y CONFIG_KSU_ENABLE_FULL_UID_CHECKS=y"
+              OPTS="$OPTS CONFIG_KSU_THRONE_TRACKER_ALWAYS_THREADED=y CONFIG_KSU_SHELL_HAS_SU_ALWAYS=y"
+              OPTS="$OPTS CONFIG_KSU_LSM_SECURITY_HOOKS=y"
               if [ "${{ inputs.apply_susfs }}" = "true" ]; then
                 # 只有真正覆盖了 SUSFS 2.4.0 源码时才开 SUSFS 编译开关。
                 # 树内 1.5.7 的 fs/susfs.c 缺 susfs_is_current_zygote_domain 实现，
@@ -904,7 +912,11 @@ jobs:
                 # 基础项：内核内 SUSFS 本体。日志开关关掉：
                 # CONFIG_KSU_SUSFS_ENABLE_LOG 一关，fs/susfs.c 里那 131 条
                 # SUSFS_LOGI / SUSFS_LOGE 全部展开成空宏，一行都不进内核。
-                OPTS="$OPTS CONFIG_KSU_SUSFS=y"
+                # HIDE_KSU_SUSFS_SYMBOLS 是 SUSFS 功能项：实现就在
+                # kernel/kallsyms.c 的 s_show() 里，开了之后 ksu_ / susfs_ / ksud
+                # 前缀的符号不会出现在 /proc/kallsyms。
+                OPTS="$OPTS CONFIG_KSU_SUSFS=y CONFIG_KSU_SUSFS_INLINE_HOOK=y"
+                OPTS="$OPTS CONFIG_KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS=y CONFIG_KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG=y"
                 case "$SPROF" in
                   none)
                     # 只编 susfs.c 本体，所有钩子（SUS_PATH 等）全关。
@@ -1063,18 +1075,6 @@ jobs:
           CONFIG_KSU=y
           CONFIG_KSU_MANUAL_SU=y
           CONFIG_KSU=y
-          # 官方总静音开关：kernel_includes.h 里把 pr_emerg/pr_alert/pr_crit/pr_err/
-          # pr_warn/pr_notice/pr_info/pr_debug/pr_devel/printk 全部定义成 do { } while (0)。
-          # 一处开关盖住 drivers/kernelsu 下所有打印，不需要逐条改写。
-          # 它依赖 !CONFIG_KSU_DEBUG，而 KSU_DEBUG 默认就是 n。
-          CONFIG_KSU_NOPRINTK=y
-          # 以下为 Nova 全功能，逐项显式打开
-          CONFIG_KSU_FEATURE_ADBROOT=y
-          CONFIG_KSU_HOSTSREDIRECT=y
-          CONFIG_KSU_ENABLE_FULL_UID_CHECKS=y
-          CONFIG_KSU_THRONE_TRACKER_ALWAYS_THREADED=y
-          CONFIG_KSU_SHELL_HAS_SU_ALWAYS=y
-          CONFIG_KSU_LSM_SECURITY_HOOKS=y
           CONFIG_KSU_SUSFS=y
           CONFIG_KSU_SUSFS_INLINE_HOOK=y
           CONFIG_KSU_SUSFS_SUS_PATH=y
