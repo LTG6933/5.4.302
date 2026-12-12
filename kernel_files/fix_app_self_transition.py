@@ -119,10 +119,17 @@ def main():
         print('%s: 已打过，跳过' % TARGET)
         return 0
     n = s.count(ANCHOR)
-    if n != 1:
-        print('ERROR: 锚点出现 %d 次（期望 1）' % n)
+    # fix_selinux_54.py 会把 apply_kernelsu_rules 分成 5.4 与 5.8+ 两套，
+    # 所以这个锚点在 3/3 阶段通常是 2 次：83 行是 5.4 那套（KSU_54_RULES
+    # 从 51 行起），255 行是 5.8+ 那套（196 行的 #else）。5.4 在前，
+    # 只替换第一次即可，规则会落进 5.4 分支。
+    if n < 1:
+        print('ERROR: 锚点出现 0 次，rules.c 结构和预期不符')
         return 1
     s = s.replace(ANCHOR, NEW, 1)
+    if s.count('KSU_APPDOMAIN_SELF_TRANSITION') != 1:
+        print('ERROR: 插入后标记数异常')
+        return 1
     with io.open(p, 'w', encoding='utf-8') as f:
         f.write(s)
     print('%s: app 域 self transition 已补' % TARGET)
