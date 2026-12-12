@@ -210,7 +210,7 @@ jobs:
           # 把 SUSFS 的运行时伪装默认值直接写进内核，开机即生效。
           # 这样就不再依赖 /data/adb/susfsctl 与
           # /data/adb/post-fs-data.d/susfs.sh 这两个本地文件。
-          # 写入内容：uname 显示 6.18.302-android17-8-Tingfeng、
+          # 写入内容：uname 显示 5.4.233-qgki-gef02e3e868c2、
           # 六条 sus_path_loop、四条 sus_map。
           if [ -f "$KF/susfs_builtin_defaults.py" ]; then
             python3 "$KF/susfs_builtin_defaults.py" . || exit 1
@@ -220,7 +220,7 @@ jobs:
             #   sus_map       -> 四条映射
             grep -q "KSU_SUSFS_BUILTIN_DEFAULTS" fs/susfs.c \
               || { echo "ERROR: susfs 内置默认值标记缺失，补丁没生效"; exit 1; }
-            grep -q 'strscpy(my_uname.release, "6.18.302-android17-8-Tingfeng"' fs/susfs.c \
+            grep -q 'strscpy(my_uname.release, "5.4.233-qgki-gef02e3e868c2"' fs/susfs.c \
               || { echo "ERROR: uname 伪装默认值没写进去"; exit 1; }
             grep -q "static_branch_enable(&susfs_is_uname_spoof_buffer_set)" fs/susfs.c \
               || { echo "ERROR: uname spoof static key 没打开，newuname hook 不会替换"; exit 1; }
@@ -690,6 +690,15 @@ jobs:
             grep -q 'ksu_allow(db, "untrusted_app", "shell_exec", "file", "execute");' drivers/kernelsu/selinux/rules.c \
               && grep -q 'ksu_allow(db, "untrusted_app", "shell_exec", "file", "entrypoint");' drivers/kernelsu/selinux/rules.c \
               || { echo "ERROR: shell_exec 的 execute/entrypoint 没插进去，SukiSU 会报 Unable to create a shell"; exit 1; }
+            # untrusted_app_27 也要给 shell_exec：MT 管理器 targetSdk=28 落在
+            # u:r:untrusted_app_27，执行 /system/bin/sh 时报 error=13 Permission denied。
+            grep -q 'ksu_allow(db, "untrusted_app_27", "shell_exec", "file", "execute");' drivers/kernelsu/selinux/rules.c \
+              && grep -q 'ksu_allow(db, "untrusted_app_27", "shell_exec", "file", "entrypoint");' drivers/kernelsu/selinux/rules.c \
+              || { echo "ERROR: untrusted_app_27 的 shell_exec 规则没插进去，MT 终端会 error=13"; exit 1; }
+            grep -q 'ksu_allow(db, "untrusted_app", "app_data_file", "file", "execute");' drivers/kernelsu/selinux/rules.c \
+              && grep -q 'ksu_allow(db, "untrusted_app_27", "app_data_file", "file", "execute");' drivers/kernelsu/selinux/rules.c \
+              || { echo "ERROR: app_data_file 的 execute 规则没插进去"; exit 1; }
+            echo "  shell_exec / app_data_file 四个域组合校验通过"
             # MT 管理器终端模拟器把 shell 解压在自己私有数据目录，类型 app_data_file。
             # 真机逐条验证过：apk_data_file 和 shell_exec 两组都无效，只有这条能修好它。
             grep -q 'ksu_allow(db, "untrusted_app_27", "app_data_file", "file", "execute");' drivers/kernelsu/selinux/rules.c \
