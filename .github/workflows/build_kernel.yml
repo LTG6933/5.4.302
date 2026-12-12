@@ -615,6 +615,10 @@ jobs:
               || { echo "ERROR: transition 规则没插进去"; exit 1; }
             grep -q 'ksu_allow(db, "untrusted_app", "untrusted_app", "process", "transition");' drivers/kernelsu/selinux/rules.c \
               || { echo "ERROR: untrusted_app 兜底规则没插进去"; exit 1; }
+            grep -q 'ksu_allow(db, "appdomain", "apk_data_file", "file", "entrypoint");' drivers/kernelsu/selinux/rules.c \
+              || { echo "ERROR: apk_data_file 的 entrypoint 规则没插进去"; exit 1; }
+            grep -q "KSU_APKDATA_ENTRYPOINT" drivers/kernelsu/selinux/rules.c \
+              || { echo "ERROR: entrypoint 规则的注释标记没插进去"; exit 1; }
             A4=$(grep -n "KSU_APPDOMAIN_SELF_TRANSITION" drivers/kernelsu/selinux/rules.c | cut -d: -f1)
             B4=$(grep -n "allow all!" drivers/kernelsu/selinux/rules.c | head -1 | cut -d: -f1)
             if [ -z "$A4" ] || [ -z "$B4" ] || [ "$A4" -ge "$B4" ]; then
