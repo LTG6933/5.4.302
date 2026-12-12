@@ -105,6 +105,11 @@ HOOK = r'''
 #include <linux/uaccess.h>
 
 extern void susfs_spoof_uname(struct new_utsname *tmp);
+/* DEFINE_STATIC_KEY_FALSE 在 fs/susfs.c 里，只有 set-uname 成功后才打开。
+ * 这个判断必须有：susfs_spoof_uname() 内部不做任何条件判断，会无条件把
+ * my_uname 覆盖进去，而 my_uname 初值是全零。开机早期 set-uname 还没跑，
+ * 少了这一层就会把 uname -r 清成空字符串。 */
+extern struct static_key_false susfs_is_uname_spoof_buffer_set;
 
 long __nocfi ksu_hook_susfs_newuname(int orig_nr, const struct pt_regs *regs)
 {
@@ -115,7 +120,7 @@ long __nocfi ksu_hook_susfs_newuname(int orig_nr, const struct pt_regs *regs)
 	uname_buf = (struct new_utsname __user *)PT_REGS_PARM1(regs);
 	ret = ksu_syscall_table[orig_nr](regs);
 
-	if (ret == 0 && uname_buf) {
+	if (ret == 0 && uname_buf && static_key_enabled(&susfs_is_uname_spoof_buffer_set.key)) {
 		if (!copy_from_user(&tmp, uname_buf, sizeof(tmp))) {
 			susfs_spoof_uname(&tmp);
 			if (copy_to_user(uname_buf, &tmp, sizeof(tmp)))
@@ -139,8 +144,13 @@ REGISTER = r'''
 #ifdef CONFIG_KSU_SUSFS
     /* KSU_SUSFS_UNAME_SPOOF_HOOK
      * 把 newuname 接到 susfs_spoof_uname，让 susfsctl set-uname 真正生效。
+     * 注意号宏：5.4 的 asm-generic/unistd.h 里是
+     *   __SYSCALL(__NR_uname, sys_newuname)
+     * 也就是 syscall 160 在源码里的名字是 __NR_uname。
+     * __NR_newuname 在 Linux 源码里不存在（那是 glibc 的写法），
+     * 用了会报 use of undeclared identifier '__NR_newuname'。
      */
-    if (ksu_register_syscall_hook(__NR_newuname, ksu_hook_susfs_newuname))
+    if (ksu_register_syscall_hook(__NR_uname, ksu_hook_susfs_newuname))
         pr_err("failed to register susfs newuname hook\n");
 #endif
 '''
@@ -216,7 +226,7 @@ def patch_init(root):
         print('%s: 已打过，跳过' % INIT_C)
         return 0
 
-    # __NR_newuname 需要 asm/unistd.h（prctl 那步可能已经补过）
+    # __NR_uname 需要 asm/unistd.h（prctl 那步可能已经补过）
     if '#include <asm/unistd.h>' not in s:
         anchor = '#include "hook/syscall_hook.h"\n'
         if s.count(anchor) != 1:
