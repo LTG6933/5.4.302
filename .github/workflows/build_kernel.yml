@@ -413,6 +413,25 @@ jobs:
             grep -q "asm/unistd.h" drivers/kernelsu/core/init.c \
               || { echo "ERROR: __NR_prctl 缺头文件"; exit 1; }
             echo "  SUSFS prctl 分发器：三处已就位"
+
+            # ksud 的 SuSFS 调用不是 prctl，而是
+            #   reboot(0xDEADBEEF, 0xFAFAFAFA, cmd, &payload)
+            # 依据 SukiSU 源码 userspace/ksud/src/susfs/abi/syscall.rs。
+            # Nova 的 reboot 入口只认第二个 magic 等于 0xCAFEBABE（装 fd 用），
+            # 0xFAFAFAFA 在这里被直接忽略，reboot 因 magic 无效返回 -EINVAL，
+            # payload 一个字节都没被填，ksud 读到的永远是哨兵
+            # ERR_CMD_NOT_SUPPORTED，于是 status 恒为 "unsupport"。
+            # 这一步把 reboot 入口接到同一批 susfs_* 处理函数上。
+            python3 "$KF/fix_susfs_reboot_magic.py" . || exit 1
+            grep -q "KSU_SUSFS_REBOOT_MAGIC" drivers/kernelsu/hook/syscall_event_bridge.c \
+              || { echo "ERROR: reboot 分发器没插进去"; exit 1; }
+            grep -q "int __nocfi susfs_dispatch_cmd" drivers/kernelsu/hook/syscall_event_bridge.c \
+              || { echo "ERROR: susfs_dispatch_cmd 没有定义"; exit 1; }
+            grep -q "susfs_dispatch_cmd" drivers/kernelsu/supercall/supercall.c \
+              || { echo "ERROR: reboot 入口没接上分发器"; exit 1; }
+            grep -q "susfs_def.h" drivers/kernelsu/supercall/supercall.c \
+              || { echo "ERROR: supercall.c 缺 susfs_def.h"; exit 1; }
+            echo "  SUSFS reboot 通道：四处已就位"
           fi
           # susfs 扩展的 get 恒返回 0，管理器从那个字段读到的永远是「没有」。
           # 而 2.4.0 的 susfs_init() 只做 INIT_WORK 和打日志，没有任何可查询
