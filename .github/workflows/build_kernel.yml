@@ -318,7 +318,13 @@ jobs:
           NOVA_SRC="${RUNNER_TEMP}/nova-src"
           rm -rf "$NOVA_SRC"
           NOVA_REPO="https://git.zako.shirkneko.top:20004/shirkneko/SukiSU"
+          NOVA_REPO_ALT="https://github.com/SukiSU-Nova/SukiSU-Nova"
           NOVA_BRANCH="main"
+          # 主源是自建 Gitea，2026-12-12 那次构建它连吐三次 504（网关超时）。
+          # GitHub 上 SukiSU-Nova/SukiSU-Nova 是官方仓库，但它 main 的 HEAD
+          # 停在 1439545f，比我们要的 d481f4d0 落后 171 个 commit。直接 clone
+          # 分支会拿到旧代码，补丁的锚点可能对不上，所以备用源按 SHA 取。
+          NOVA_PIN="d481f4d0965a418fbe5bb7d9986306d6f5d3735a"
           # 这个源是自建 Gitea，浅克隆偶发 early EOF / invalid index-pack output，
           # 上一次就栽在这里（3 分 23 秒后断，整轮构建作废）。
           # 三重加固：放大 postBuffer、放宽低速判定、失败自动重试三次。
@@ -327,22 +333,41 @@ jobs:
           git config --global http.lowSpeedTime 300
           git config --global core.compression 0
           NOVA_OK=0
-          for _try in 1 2 3; do
+          nova_try_clone() {
+            # $1=仓库  $2=分支或空  $3=pin 的 SHA 或空
+            _repo="$1"; _br="$2"; _pin="$3"
             rm -rf "$NOVA_SRC"
-            echo "=== Nova 克隆尝试 $_try/3 ==="
-            if git clone --depth 1 -b "$NOVA_BRANCH" "$NOVA_REPO" "$NOVA_SRC" 2>&1 | tail -3; then
-              if [ -f "$NOVA_SRC/kernel/Kbuild" ] || [ -f "$NOVA_SRC/kernel/Makefile" ]; then
-                NOVA_OK=1
-                break
-              fi
+            if [ -n "$_pin" ]; then
+              mkdir -p "$NOVA_SRC"
+              git -C "$NOVA_SRC" init -q
+              git -C "$NOVA_SRC" remote add origin "$_repo"
+              git -C "$NOVA_SRC" fetch --depth 1 origin "$_pin" 2>&1 | tail -3 || return 1
+              git -C "$NOVA_SRC" checkout -q FETCH_HEAD || return 1
+            else
+              git clone --depth 1 -b "$_br" "$_repo" "$NOVA_SRC" 2>&1 | tail -3 || return 1
             fi
+            [ -f "$NOVA_SRC/kernel/Kbuild" ] || [ -f "$NOVA_SRC/kernel/Makefile" ]
+          }
+          for _try in 1 2 3; do
+            echo "=== Nova 克隆尝试 $_try/3（主源 ${NOVA_BRANCH}）==="
+            if nova_try_clone "$NOVA_REPO" "$NOVA_BRANCH" ""; then NOVA_OK=1; break; fi
             echo "  第 $_try 次没成，$((_try * 10)) 秒后重试"
             sleep $((_try * 10))
           done
           if [ "$NOVA_OK" != "1" ]; then
-            echo "Nova 克隆三次都失败，源: $NOVA_REPO"
-            echo "  这是网络传输问题，不是代码问题，重新跑一次通常就能过"
-            echo "  如果连续多轮都断在同一处，把这段日志发出来，我改用备用源"
+            echo "主源三次都失败，切 GitHub 备用源（按 SHA ${NOVA_PIN:0:8} 取）"
+            for _try in 1 2 3; do
+              echo "=== Nova 克隆尝试 $_try/3（备用源 pin）==="
+              if nova_try_clone "$NOVA_REPO_ALT" "" "$NOVA_PIN"; then NOVA_OK=1; break; fi
+              echo "  第 $_try 次没成，$((_try * 10)) 秒后重试"
+              sleep $((_try * 10))
+            done
+          fi
+          if [ "$NOVA_OK" != "1" ]; then
+            echo "Nova 两个源都失败"
+            echo "  主源: $NOVA_REPO"
+            echo "  备用: $NOVA_REPO_ALT @ $NOVA_PIN"
+            echo "  这是网络问题，不是代码问题"
             exit 1
           fi
           NOVA_SHA=$(git -C "$NOVA_SRC" rev-parse --short=8 HEAD)
