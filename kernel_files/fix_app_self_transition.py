@@ -110,15 +110,25 @@ NEW = '''    /* KSU_APPDOMAIN_SELF_TRANSITION
      *       tcontext=u:object_r:apk_data_file:s0
      *       tclass=file
      * 补一条，把 apk_data_file 的 entrypoint 对 app 域开放。
+     *
+     * 写法说明：这里不用 appdomain 属性，而是逐个具体类型写。
+     * process 类的 transition 走 sattr 属性表展开，属性名可用；
+     * 但 file 类的 avtab 查找按具体类型精确匹配，用属性名写进去
+     * 在 file 类上命中不稳定 —— 真机上单独加
+     *     allow untrusted_app apk_data_file file *
+     * 对 SukiSU 无效，正说明这一条不能只靠属性。
      */
-    ksu_allow(db, "appdomain", "apk_data_file", "file", "entrypoint");
+    ksu_allow(db, "untrusted_app", "apk_data_file", "file", "entrypoint");
+    ksu_allow(db, "untrusted_app_27", "apk_data_file", "file", "entrypoint");
     /* KSU_APKDATA_EXECUTE
      * execve 要过两道关：先是 inode_permission 查 file:execute，
      * 再是 security_bprm_check 查 file:entrypoint。
      * 上面只补了 entrypoint，这里把 execute 一起补上，
      * 覆盖「app 从自己 APK 的 lib 目录 exec 二进制」这一类。
+     * 同样按具体类型写，理由同上。
      */
-    ksu_allow(db, "appdomain", "apk_data_file", "file", "execute");
+    ksu_allow(db, "untrusted_app", "apk_data_file", "file", "execute");
+    ksu_allow(db, "untrusted_app_27", "apk_data_file", "file", "execute");
     /* KSU_SHELL_EXEC_ENTRYPOINT
      * ksud 的 grant_root 最后一步是 execve("sh")，sh 解析到 /system/bin/sh，
      * 它的 SELinux 类型是 shell_exec。AOSP 标准策略里 app 域对 shell_exec
@@ -195,14 +205,14 @@ def main():
         print('ERROR: KSU_SHELL_EXEC_ENTRYPOINT 标记数异常')
         return 1
     # 每条规则各出现一次
-    for need in ('"shell_exec", "file", "execute"',
-                 '"shell_exec", "file", "entrypoint"',
-                 '"apk_data_file", "file", "entrypoint"',
-                 '"apk_data_file", "file", "execute"',
-                 '"app_data_file", "file", "execute"',
-                 '"app_data_file", "file", "entrypoint"'):
-        if s.count(need) != 1:
-            print('ERROR: %s 出现 %d 次（期望 1）' % (need, s.count(need)))
+    for need, want in (('"shell_exec", "file", "execute"', 1),
+                       ('"shell_exec", "file", "entrypoint"', 1),
+                       ('"apk_data_file", "file", "entrypoint"', 2),
+                       ('"apk_data_file", "file", "execute"', 2),
+                       ('"app_data_file", "file", "execute"', 1),
+                       ('"app_data_file", "file", "entrypoint"', 1)):
+        if s.count(need) != want:
+            print('ERROR: %s 出现 %d 次（期望 %d）' % (need, s.count(need), want))
             return 1
     with io.open(p, 'w', encoding='utf-8') as f:
         f.write(s)

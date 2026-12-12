@@ -166,7 +166,7 @@ def main():
     for need in ('6.18.302-android17-8-Tingfeng',
                  '"builtin sus_path_loop',
                  '"builtin sus_map',
-                 'LH_SUS_PATH_LOOP, bl->list'.split(',')[0]):
+                 'LH_SUS_PATH_LOOP'):
         if need not in s:
             print('ERROR: 插入后找不到 %s' % need)
             return 1
