@@ -207,6 +207,16 @@ jobs:
             echo "ERROR: 缺 fix_susfs_inode_guard.py，SUS_PATH 热路径没有空指针防御"
             exit 1
           fi
+          # 把 SUSFS 的运行时伪装默认值直接写进内核，开机即生效。
+          # 这样就不再依赖 /data/adb/susfsctl 与
+          # /data/adb/post-fs-data.d/susfs.sh 这两个本地文件。
+          # 写入内容：uname 显示 6.18.302-android17-8-Tingfeng、
+          # 六条 sus_path_loop、四条 sus_map。
+          if [ -f "$KF/susfs_builtin_defaults.py" ]; then
+            python3 "$KF/susfs_builtin_defaults.py" . || exit 1
+          else
+            echo "WARN: 缺 susfs_builtin_defaults.py，伪装默认值不会内建，仍需本地 susfsctl"
+          fi
           echo "  -- 覆盖只用 SUSFS 逻辑的文件 --"
           SFS="${{ inputs.susfs_files }}"
           if [ -n "$SFS" ]; then
