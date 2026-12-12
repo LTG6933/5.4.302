@@ -1332,6 +1332,10 @@ jobs:
 
       - name: Pack boot.img
         if: ${{ inputs.boot_base_url != '' }}
+        # 底板链接填错、失效、或者 GitHub 改了跳转，都不该连累已经编好的
+        # Image 和 AnyKernel3 zip。这一步失败只说明 boot.img 没做出来，
+        # 后面的 Upload artifacts 仍然照常执行。
+        continue-on-error: true
         run: |
           set -e
           echo "=== 下载底板 boot.img ==="
