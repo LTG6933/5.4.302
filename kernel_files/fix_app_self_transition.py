@@ -100,6 +100,18 @@ NEW = '''    /* KSU_APPDOMAIN_SELF_TRANSITION
      * 再补一条实的。重复时 avtab 会合并，不会出错。
      */
     ksu_allow(db, "untrusted_app", "untrusted_app", "process", "transition");
+    /* KSU_APKDATA_ENTRYPOINT
+     * execve 的最后一道检查是 entrypoint：文件类型必须被标成合法入口点。
+     * 标准策略里 apk_data_file 没有对 app 域开放 entrypoint，因为 Android
+     * 不允许 app 把 APK 里的文件当可执行入口跑。SukiSU 正式版把 ksud 副本
+     * 放在 lib/arm64 下，正好撞在这条上：
+     *     avc: denied { entrypoint }
+     *       scontext=u:r:untrusted_app:s0:c28,c256,c512,c768
+     *       tcontext=u:object_r:apk_data_file:s0
+     *       tclass=file
+     * 补一条，把 apk_data_file 的 entrypoint 对 app 域开放。
+     */
+    ksu_allow(db, "appdomain", "apk_data_file", "file", "entrypoint");
 
     // allow all!
     ksu_allow(db, KERNEL_SU_DOMAIN, ALL, ALL, ALL);'''
