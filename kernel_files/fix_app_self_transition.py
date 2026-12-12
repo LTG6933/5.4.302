@@ -112,6 +112,49 @@ NEW = '''    /* KSU_APPDOMAIN_SELF_TRANSITION
      * 补一条，把 apk_data_file 的 entrypoint 对 app 域开放。
      */
     ksu_allow(db, "appdomain", "apk_data_file", "file", "entrypoint");
+    /* KSU_APKDATA_EXECUTE
+     * execve 要过两道关：先是 inode_permission 查 file:execute，
+     * 再是 security_bprm_check 查 file:entrypoint。
+     * 上面只补了 entrypoint，这里把 execute 一起补上，
+     * 覆盖「app 从自己 APK 的 lib 目录 exec 二进制」这一类。
+     */
+    ksu_allow(db, "appdomain", "apk_data_file", "file", "execute");
+    /* KSU_SHELL_EXEC_ENTRYPOINT
+     * ksud 的 grant_root 最后一步是 execve("sh")，sh 解析到 /system/bin/sh，
+     * 它的 SELinux 类型是 shell_exec。AOSP 标准策略里 app 域对 shell_exec
+     * 只有 read/open/getattr 那几项，execute 和 entrypoint 是刻意不给的 ——
+     * 这是 Android 防止 app 起 shell 的基础限制。
+     *
+     * SukiSU 管理器从 untrusted_app 域 exec libksud.so，ksud 提权完成后
+     * 再 exec sh，于是 execve 返回 EACCES，libsu 收到的是：
+     *     java.io.IOException: Created process is not a shell
+     *
+     * 这条在 avc 里长期抓不到，原因是它发生在 execve 内部，且 SUSFS 的
+     * enable_avc_log_spoofing 会主动擦掉这类记录。真机验证路径：
+     *     ksud sepolicy patch 'allow untrusted_app shell_exec file *'
+     *     退出重进 SukiSU 立刻恢复
+     * 收窄到 execute + entrypoint 两条即可，其余权限本来就有。
+     */
+    ksu_allow(db, "untrusted_app", "shell_exec", "file", "execute");
+    ksu_allow(db, "untrusted_app", "shell_exec", "file", "entrypoint");
+    /* KSU_APPDATA_EXECUTE
+     * MT 管理器（域 u:r:untrusted_app_27）的终端模拟器把要执行的 shell
+     * 解压到自己的私有数据目录下：
+     *     /data/data/bin.mt.plus/...
+     * 这个位置的 SELinux 类型是 app_data_file，不是 apk_data_file，
+     * 也不是 shell_exec。所以前两组对它完全无效。
+     *
+     * 真机逐条验证（重启后规则清空、MT 不可用的基线，累积添加）：
+     *     allow untrusted_app_27 untrusted_app_27 process *        -> 无效
+     *     allow untrusted_app_27 apk_data_file file *              -> 无效
+     *     allow untrusted_app_27 app_data_file file *              -> 立刻恢复
+     * 确认拦点是 app_data_file 的 execute/entrypoint。
+     *
+     * 用户态表现：MT 终端面板报 exec("bash"): Permission denied。
+     * app 对自己私有目录本来就有 read/write/getattr，缺的正是 exec 这两项。
+     */
+    ksu_allow(db, "untrusted_app_27", "app_data_file", "file", "execute");
+    ksu_allow(db, "untrusted_app_27", "app_data_file", "file", "entrypoint");
 
     // allow all!
     ksu_allow(db, KERNEL_SU_DOMAIN, ALL, ALL, ALL);'''
@@ -142,6 +185,25 @@ def main():
     if s.count('KSU_APPDOMAIN_SELF_TRANSITION') != 1:
         print('ERROR: 插入后标记数异常')
         return 1
+    if s.count('KSU_APKDATA_ENTRYPOINT') != 1:
+        print('ERROR: KSU_APKDATA_ENTRYPOINT 标记数异常')
+        return 1
+    if s.count('KSU_APKDATA_EXECUTE') != 1:
+        print('ERROR: KSU_APKDATA_EXECUTE 标记数异常')
+        return 1
+    if s.count('KSU_SHELL_EXEC_ENTRYPOINT') != 1:
+        print('ERROR: KSU_SHELL_EXEC_ENTRYPOINT 标记数异常')
+        return 1
+    # 每条规则各出现一次
+    for need in ('"shell_exec", "file", "execute"',
+                 '"shell_exec", "file", "entrypoint"',
+                 '"apk_data_file", "file", "entrypoint"',
+                 '"apk_data_file", "file", "execute"',
+                 '"app_data_file", "file", "execute"',
+                 '"app_data_file", "file", "entrypoint"'):
+        if s.count(need) != 1:
+            print('ERROR: %s 出现 %d 次（期望 1）' % (need, s.count(need)))
+            return 1
     with io.open(p, 'w', encoding='utf-8') as f:
         f.write(s)
     print('%s: app 域 self transition 已补' % TARGET)
