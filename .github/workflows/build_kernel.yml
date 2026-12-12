@@ -219,6 +219,27 @@ jobs:
           # 六条 sus_path_loop、四条 sus_map。
           if [ -f "$KF/susfs_builtin_defaults.py" ]; then
             python3 "$KF/susfs_builtin_defaults.py" . || exit 1
+            # 这三项是功能落地的直接证据，缺任何一项都说明补丁静默失败：
+            #   uname 值  -> 管理器与设置里显示的版本串
+            #   sus_path_loop -> 六条隐藏路径
+            #   sus_map       -> 四条映射
+            grep -q "KSU_SUSFS_BUILTIN_DEFAULTS" fs/susfs.c \
+              || { echo "ERROR: susfs 内置默认值标记缺失，补丁没生效"; exit 1; }
+            grep -q 'strscpy(my_uname.release, "6.18.302-android17-8-Tingfeng"' fs/susfs.c \
+              || { echo "ERROR: uname 伪装默认值没写进去"; exit 1; }
+            grep -q "static_branch_enable(&susfs_is_uname_spoof_buffer_set)" fs/susfs.c \
+              || { echo "ERROR: uname spoof static key 没打开，newuname hook 不会替换"; exit 1; }
+            test "$(grep -c 'builtin_loop_paths\[' fs/susfs.c)" -ge 3 \
+              || { echo "ERROR: sus_path_loop 的六条路径没写进去"; exit 1; }
+            grep -q '"/data/media/0/Android/data/bin.mt.plus"' fs/susfs.c \
+              && grep -q '"/sys/kernel/tracing"' fs/susfs.c \
+              || { echo "ERROR: sus_path_loop 路径清单不完整"; exit 1; }
+            # builtin_map_paths 在源码里只出现两处：定义一次、kern_path 引用一次
+            test "$(grep -c 'builtin_map_paths\[' fs/susfs.c)" -ge 2 \
+              || { echo "ERROR: sus_map 的四条路径没写进去"; exit 1; }
+            grep -q '"/dev/mnt/"' fs/susfs.c && grep -q '"/vendor/bin/"' fs/susfs.c \
+              || { echo "ERROR: sus_map 路径清单不完整"; exit 1; }
+            echo "  susfs 内置默认值已就位（uname + 6 loop + 4 map）"
           else
             echo "WARN: 缺 susfs_builtin_defaults.py，伪装默认值不会内建，仍需本地 susfsctl"
           fi
@@ -817,6 +838,13 @@ jobs:
           for mf in drivers/kernelsu/Kbuild drivers/kernelsu/Makefile; do
             if [ -f "$mf" ] && grep -q "^KSU_SRC" "$mf"; then
               python3 "$KF/nova_version_patch.py" "$mf" "$NOVA_SHA" "$NOVA_BR" || exit 1
+              # 分支段固定 Tingfeng，前面 v<VERSION_TAG>-<sha> 保持真实。
+              # 少了这条校验，@ 后面串错成 HEAD 也会一路绿灯下去。
+              grep -q '@Tingfeng' "$mf" \
+                || { echo "ERROR: $mf 的 KSU_VERSION_FULL 里没有 @Tingfeng"; exit 1; }
+              grep -q 'KSU_VERSION_FULL := v$(VERSION_TAG)-' "$mf" \
+                || { echo "ERROR: $mf 的 KSU_VERSION_FULL 前缀被破坏"; exit 1; }
+              echo "  版本戳: $(grep -m1 '^KSU_VERSION_FULL' "$mf")"
             fi
           done
           echo "  Nova 文件数: $(find drivers/kernelsu -name '*.c' -o -name '*.h' | wc -l)"
