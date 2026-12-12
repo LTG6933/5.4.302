@@ -555,6 +555,36 @@ jobs:
             # 策略被改过，进一步加剧。
             # 修法：失败时退回原始实现，隐藏照做，但不阻断用户态。
             python3 "$KF/fix_selinux_hide_fallback.py" . || exit 1
+            # setxattr 这处一旦也做隐藏，ksud 给 bash / su / ksud 打标签就可能落不下去，
+            # 文件保留创建时的默认上下文，ksu 域对它没有 execute，终端一进去就退出：
+            #     exec("bash"): Permission denied
+            # 这处隐藏收益很低（检测方只是能看到一次 setxattr 的返回值），代价却太大，
+            # 所以整条路径交回原始实现。其余三处隐藏不受影响。
+            python3 "$KF/fix_selinux_hide_setxattr_passthrough.py" . || exit 1
+            grep -q "KSU_SELINUX_HIDE_SETXATTR_PASSTHROUGH" drivers/kernelsu/feature/selinux_hide.c \
+              || { echo "ERROR: inode_setxattr 放行没插进去"; exit 1; }
+            A2=$(grep -n "KSU_SELINUX_HIDE_SETXATTR_PASSTHROUGH" drivers/kernelsu/feature/selinux_hide.c | cut -d: -f1)
+            B2=$(grep -n "if (likely(current_uid().val < 10000) || strcmp(name, XATTR_NAME_SELINUX))" drivers/kernelsu/feature/selinux_hide.c | cut -d: -f1)
+            if [ -z "$A2" ] || [ -z "$B2" ] || [ "$A2" -ge "$B2" ]; then
+              echo "ERROR: setxattr 放行位置不对 (A2=$A2 B2=$B2)"
+              exit 1
+            fi
+            echo "  selinux_hide setxattr 放行已就位（$A2 < $B2）"
+            # access 这处原本对任何来源都按 backup_sepolicy 算 allowed，答出来的结果
+            # 与运行时策略不一致。普通 app 用它判断「我能不能 exec 某文件」就会踩空：
+            # 以为能，实际被拒，报 error=13。典型现场是 MT 的 bash 在私有目录里、
+            # 带 category，以 app 身份跑是 granted，提权到 su 域之后内核会拒。
+            # 所以只对 KSU 自己的域伪造，其余交回原始实现拿真实答案。
+            python3 "$KF/fix_selinux_hide_access_scope.py" . || exit 1
+            grep -q "KSU_SELINUX_HIDE_ACCESS_SCOPE" drivers/kernelsu/feature/selinux_hide.c \
+              || { echo "ERROR: access 伪造范围没收窄"; exit 1; }
+            grep -q 'strncmp(scon, "u:r:su:", 7)' drivers/kernelsu/feature/selinux_hide.c \
+              || { echo "ERROR: access 的 su 域判断没插进去"; exit 1; }
+            grep -q 'strncmp(scon, "u:r:ksu:", 8)' drivers/kernelsu/feature/selinux_hide.c \
+              || { echo "ERROR: access 的 ksu 域判断没插进去"; exit 1; }
+            grep -q 'strncmp(scon, "u:r:priv_app:", 13)' drivers/kernelsu/feature/selinux_hide.c \
+              || { echo "ERROR: access 的 priv_app 域判断没插进去，或前缀长度写错了"; exit 1; }
+            echo "  selinux_hide access 伪造范围已收窄（只对 su/ksu/priv_app）"
             grep -q "KSU_SELINUX_HIDE_FALLBACK_V2" drivers/kernelsu/feature/selinux_hide.c \
               || { echo "ERROR: selinux_hide 失败回退没插进去"; exit 1; }
             ! grep -q "return error2 ?: error" drivers/kernelsu/feature/selinux_hide.c \
