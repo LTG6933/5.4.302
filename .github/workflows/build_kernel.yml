@@ -59,6 +59,11 @@ on:
         required: false
         type: string
         default: ''
+      boot_base_url:
+        description: '底板 boot.img 的下载地址（留空=不做 boot.img）。填 Releases 直链或任意公开直链，构建时会下载它、换上本次编译的 Image、更新 header 里的 kernel_size，直接产出可 fastboot flash 的 boot.img'
+        required: false
+        type: string
+        default: ''
 
 jobs:
   build:
@@ -650,10 +655,29 @@ jobs:
               || { echo "ERROR: transition 规则没插进去"; exit 1; }
             grep -q 'ksu_allow(db, "untrusted_app", "untrusted_app", "process", "transition");' drivers/kernelsu/selinux/rules.c \
               || { echo "ERROR: untrusted_app 兜底规则没插进去"; exit 1; }
-            grep -q 'ksu_allow(db, "appdomain", "apk_data_file", "file", "entrypoint");' drivers/kernelsu/selinux/rules.c \
-              || { echo "ERROR: apk_data_file 的 entrypoint 规则没插进去"; exit 1; }
+            grep -q 'ksu_allow(db, "untrusted_app", "apk_data_file", "file", "entrypoint");' drivers/kernelsu/selinux/rules.c \
+              && grep -q 'ksu_allow(db, "untrusted_app_27", "apk_data_file", "file", "entrypoint");' drivers/kernelsu/selinux/rules.c \
+              || { echo "ERROR: apk_data_file 的 entrypoint 规则没插进去（应为 untrusted_app + untrusted_app_27 两条）"; exit 1; }
+            grep -q 'ksu_allow(db, "untrusted_app", "apk_data_file", "file", "execute");' drivers/kernelsu/selinux/rules.c \
+              && grep -q 'ksu_allow(db, "untrusted_app_27", "apk_data_file", "file", "execute");' drivers/kernelsu/selinux/rules.c \
+              || { echo "ERROR: apk_data_file 的 execute 规则没插进去"; exit 1; }
+            # SukiSU 管理器起 root shell 的真正缺口：ksud 提权后 execve /system/bin/sh，
+            # 类型是 shell_exec，AOSP 刻意不给 app 域 execute/entrypoint。
+            # 这两条缺了，用户态就是 Created process is not a shell。
+            grep -q 'ksu_allow(db, "untrusted_app", "shell_exec", "file", "execute");' drivers/kernelsu/selinux/rules.c \
+              && grep -q 'ksu_allow(db, "untrusted_app", "shell_exec", "file", "entrypoint");' drivers/kernelsu/selinux/rules.c \
+              || { echo "ERROR: shell_exec 的 execute/entrypoint 没插进去，SukiSU 会报 Unable to create a shell"; exit 1; }
+            # MT 管理器终端模拟器把 shell 解压在自己私有数据目录，类型 app_data_file。
+            # 真机逐条验证过：apk_data_file 和 shell_exec 两组都无效，只有这条能修好它。
+            grep -q 'ksu_allow(db, "untrusted_app_27", "app_data_file", "file", "execute");' drivers/kernelsu/selinux/rules.c \
+              && grep -q 'ksu_allow(db, "untrusted_app_27", "app_data_file", "file", "entrypoint");' drivers/kernelsu/selinux/rules.c \
+              || { echo "ERROR: app_data_file 的 execute/entrypoint 没插进去，MT 终端会报 exec Permission denied"; exit 1; }
             grep -q "KSU_APKDATA_ENTRYPOINT" drivers/kernelsu/selinux/rules.c \
               || { echo "ERROR: entrypoint 规则的注释标记没插进去"; exit 1; }
+            grep -q "KSU_SHELL_EXEC_ENTRYPOINT" drivers/kernelsu/selinux/rules.c \
+              || { echo "ERROR: KSU_SHELL_EXEC_ENTRYPOINT 标记缺失"; exit 1; }
+            grep -q "KSU_APPDATA_EXECUTE" drivers/kernelsu/selinux/rules.c \
+              || { echo "ERROR: KSU_APPDATA_EXECUTE 标记缺失"; exit 1; }
             A4=$(grep -n "KSU_APPDOMAIN_SELF_TRANSITION" drivers/kernelsu/selinux/rules.c | cut -d: -f1)
             B4=$(grep -n "allow all!" drivers/kernelsu/selinux/rules.c | head -1 | cut -d: -f1)
             if [ -z "$A4" ] || [ -z "$B4" ] || [ "$A4" -ge "$B4" ]; then
@@ -1278,18 +1302,29 @@ jobs:
               || echo "WARN: 未找到 ksu_handle_execveat*(KSU execve hook)"
           fi
 
-      - name: Repack boot.img (optional)
-        if: false
+      - name: Pack boot.img
+        if: ${{ inputs.boot_base_url != '' }}
         run: |
           set -e
-          git clone --depth 1 https://android.googlesource.com/platform/system/tools/mkbootimg
-          mkdir -p boot_out
-          python3 mkbootimg/unpack_bootimg.py --boot_img boot/boot.img --out boot_out
-          cat boot_out/bootimg.json || true
+          echo "=== 下载底板 boot.img ==="
+          curl -fsSL --retry 3 --connect-timeout 20 \
+            -o /tmp/boot_base.img "${{ inputs.boot_base_url }}"
+          ls -lh /tmp/boot_base.img
+          test -s /tmp/boot_base.img || { echo "ERROR: 底板下载为空"; exit 1; }
+          head -c 8 /tmp/boot_base.img | grep -q "ANDROID!" \
+            || { echo "ERROR: 底板 magic 不是 ANDROID!，不是 boot.img"; exit 1; }
+          # 带 Image 优先，没有就解 Image.gz
           K="artifacts/Image"
-          [ -f "$K" ] || K="artifacts/Image.gz"
-          python3 repack.py --boot-out boot_out --kernel "$K" --output artifacts/new-boot.img
-          ls -lh artifacts/new-boot.img
+          if [ ! -f "$K" ]; then
+            K="artifacts/Image.gz"
+            [ -f "$K" ] || { echo "ERROR: artifacts 里既没有 Image 也没有 Image.gz"; exit 1; }
+            gunzip -c "$K" > /tmp/Image
+            K=/tmp/Image
+          fi
+          echo "=== 重打包（更新 kernel_size，搬移 ramdisk）==="
+          python3 pack_boot.py /tmp/boot_base.img "$K" "artifacts/boot-${{ inputs.defconfig }}-${{ github.run_number }}.img"
+          echo "=== 产物 ==="
+          ls -lh artifacts/*.img
 
       - name: Upload artifacts
         uses: actions/upload-artifact@v4
