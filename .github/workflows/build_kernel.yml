@@ -6,15 +6,15 @@ on:
       kernel_repo:
         description: 内核源码仓库地址（建议用你自己的 fork）
         required: true
-        default: https://android.googlesource.com/kernel/common
+        default: https://github.com/azimeinei/xiaomi_kernel_odin_bpf
       kernel_branch:
         description: 分支或 tag
         required: true
-        default: android11-5.4
+        default: exp/sukisu-nova
       defconfig:
         description: defconfig 文件名（arch/arm64/configs 下）
         required: true
-        default: gki_defconfig
+        default: odin_other_defconfig
       use_tree_ksu:
         description: 用树自带 KernelSU（不替换为 SukiSU-Nova，用于排查 Nova 兼容性）
         type: boolean
@@ -22,11 +22,6 @@ on:
         default: false
       apply_ksu:
         description: 是否启用 KSU（关闭则 KSU/SUSFS 全部不编译，编出纯内核用于排查启动问题）
-        type: boolean
-        required: false
-        default: true
-      force_kpm:
-        description: 强制启用 KPM（去掉 Nova 的 5.10 版本门槛，5.4 上属实验性）
         type: boolean
         required: false
         default: true
@@ -38,12 +33,12 @@ on:
         description: 是否应用 SUSFS 2.4.0 移植补丁（树内已集成 SUSFS 时填 false）
         type: boolean
         required: false
-        default: false
+        default: true
       anykernel_zip:
         description: 是否用树内 AnyKernel3 打可刷 zip
         type: boolean
         required: false
-        default: true
+        default: false
       susfs_profile:
         description: 'SUSFS 分层（定位崩溃层用）：none=只编 susfs.c 本体、所有钩子全关；min=只开 SUS_PATH；path_kstat=路径+伪造stat；full=九项全开'
         required: false
@@ -63,7 +58,7 @@ on:
         description: '底板 boot.img 的下载地址（留空=不做 boot.img）。填 Releases 直链或任意公开直链，构建时会下载它、换上本次编译的 Image、更新 header 里的 kernel_size，直接产出可 fastboot flash 的 boot.img'
         required: false
         type: string
-        default: ''
+        default: 'https://github.com/LTG6933/5.4.302/releases/download/boot-base/odin-v100-nova-susfs240-boot.img'
 
 jobs:
   build:
@@ -240,6 +235,13 @@ jobs:
             grep -q '"/dev/mnt/"' fs/susfs.c && grep -q '"/vendor/bin/"' fs/susfs.c \
               || { echo "ERROR: sus_map 路径清单不完整"; exit 1; }
             echo "  susfs 内置默认值已就位（uname + 6 loop + 4 map）"
+            # 关掉 ENABLE_LOG 之后 #else 分支缺 SUSFS_LOGI_RL / SUSFS_LOGE_RL，
+            # 而源码里有 4 处调用，不补就是未定义标识符，编译直接失败。
+            python3 "$KF/fix_susfs_log_macros.py" . || exit 1
+            grep -q "define SUSFS_LOGI_RL(fmt, ...)" fs/susfs.c \
+              || { echo "ERROR: SUSFS_LOGI_RL 空宏没补上，关掉日志后会编译失败"; exit 1; }
+            grep -q "define SUSFS_LOGE_RL(fmt, ...)" fs/susfs.c \
+              || { echo "ERROR: SUSFS_LOGE_RL 空宏没补上，关掉日志后会编译失败"; exit 1; }
           else
             echo "WARN: 缺 susfs_builtin_defaults.py，伪装默认值不会内建，仍需本地 susfsctl"
           fi
@@ -849,13 +851,6 @@ jobs:
           done
           echo "  Nova 文件数: $(find drivers/kernelsu -name '*.c' -o -name '*.h' | wc -l)"
           echo "  Nova SUSFS 开关数: $(grep -c '^config KSU_SUSFS' drivers/kernelsu/Kconfig)"
-          if [ "${{ inputs.force_kpm }}" = "true" ]; then
-            if grep -q "LINUX_VERSION_CODE >= KERNEL_VERSION(5, 10, 0)" drivers/kernelsu/kernel_compat.h; then
-              sed -i 's/LINUX_VERSION_CODE >= KERNEL_VERSION(5, 10, 0)/LINUX_VERSION_CODE >= KERNEL_VERSION(5, 4, 0)/' drivers/kernelsu/kernel_compat.h
-              echo "  KPM 门槛已从 5.10 降到 5.4（实验性）"
-              grep -n -A1 "KERNEL_VERSION(5, 4, 0)" drivers/kernelsu/kernel_compat.h | head -3
-            fi
-          fi
           grep -m1 "VERSION_BASE" drivers/kernelsu/Makefile || true
       - name: SUSFS Kconfig, defconfig, MTD and mtdoops
         run: |
@@ -906,8 +901,10 @@ jobs:
                 # 树内 1.5.7 的 fs/susfs.c 缺 susfs_is_current_zygote_domain 实现，
                 # 开着 CONFIG_KSU_SUSFS 会在链接阶段报 undefined symbol。
                 SPROF="${{ inputs.susfs_profile }}"
-                # 基础项：内核内 SUSFS 本体 + 日志
-                OPTS="$OPTS CONFIG_KSU_SUSFS=y CONFIG_KSU_SUSFS_ENABLE_LOG=y"
+                # 基础项：内核内 SUSFS 本体。日志开关关掉：
+                # CONFIG_KSU_SUSFS_ENABLE_LOG 一关，fs/susfs.c 里那 131 条
+                # SUSFS_LOGI / SUSFS_LOGE 全部展开成空宏，一行都不进内核。
+                OPTS="$OPTS CONFIG_KSU_SUSFS=y"
                 case "$SPROF" in
                   none)
                     # 只编 susfs.c 本体，所有钩子（SUS_PATH 等）全关。
@@ -1065,14 +1062,27 @@ jobs:
           cat >> "$DFC" <<'CFG'
           CONFIG_KSU=y
           CONFIG_KSU_MANUAL_SU=y
+          CONFIG_KSU=y
+          # 官方总静音开关：kernel_includes.h 里把 pr_emerg/pr_alert/pr_crit/pr_err/
+          # pr_warn/pr_notice/pr_info/pr_debug/pr_devel/printk 全部定义成 do { } while (0)。
+          # 一处开关盖住 drivers/kernelsu 下所有打印，不需要逐条改写。
+          # 它依赖 !CONFIG_KSU_DEBUG，而 KSU_DEBUG 默认就是 n。
+          CONFIG_KSU_NOPRINTK=y
+          # 以下为 Nova 全功能，逐项显式打开
+          CONFIG_KSU_FEATURE_ADBROOT=y
+          CONFIG_KSU_HOSTSREDIRECT=y
+          CONFIG_KSU_ENABLE_FULL_UID_CHECKS=y
+          CONFIG_KSU_THRONE_TRACKER_ALWAYS_THREADED=y
+          CONFIG_KSU_SHELL_HAS_SU_ALWAYS=y
+          CONFIG_KSU_LSM_SECURITY_HOOKS=y
           CONFIG_KSU_SUSFS=y
           CONFIG_KSU_SUSFS_INLINE_HOOK=y
           CONFIG_KSU_SUSFS_SUS_PATH=y
           CONFIG_KSU_SUSFS_SUS_MOUNT=y
           CONFIG_KSU_SUSFS_SUS_KSTAT=y
           CONFIG_KSU_SUSFS_SPOOF_UNAME=y
-          CONFIG_KSU_SUSFS_ENABLE_LOG=y
-          # CONFIG_KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS is not set
+          # CONFIG_KSU_SUSFS_ENABLE_LOG is not set
+          CONFIG_KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS=y
           CONFIG_KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG=y
           CONFIG_KSU_SUSFS_OPEN_REDIRECT=y
           CONFIG_KSU_SUSFS_SUS_MAP=y
@@ -1080,6 +1090,11 @@ jobs:
           CONFIG_KSU_LSM_SECURITY_HOOKS=y
           CONFIG_KALLSYMS=y
           CONFIG_KALLSYMS_ALL=y
+          # /proc/config.gz 会把整个 .config 明码摊开，CONFIG_KSU_SUSFS_* 一览无余，
+          # zgrep 一扫就知道这台机器跑的是改过的内核。显式关掉，
+          # 不留任何可读的编译配置。
+          # CONFIG_IKCONFIG is not set
+          # CONFIG_IKCONFIG_PROC is not set
           CONFIG_EXT4_FS=y
           CFG
           sed -i 's/^[[:space:]]*//' "$DFC"
@@ -1113,6 +1128,43 @@ jobs:
               print('cmd_hdrtest host CC replaced with true')
           io.open(p, 'w').write(s)
           PYEOF
+
+      # 消除内核里所有带 ksu / susfs 字样的输出。
+      # SUSFS 自己的 131 条 SUSFS_LOGI/LOGE 已经由 CONFIG_KSU_SUSFS_ENABLE_LOG
+      # 关成空宏；这里处理 Nova 自己 kernel/ 目录里那些不受 config 控制的
+      # pr_info / pr_err / pr_warn，统一降级成 pr_debug（常规构建下是 no_printk，
+      # 只做参数检查、不产生输出）。
+      - name: Silence ksu/susfs log output
+        run: |
+          set -e
+          cd kernel
+          if [ ! -f "$GITHUB_WORKSPACE/kernel_files/silence_logs.py" ]; then
+            echo "ERROR: 缺 kernel_files/silence_logs.py"; exit 1
+          fi
+          python3 "$GITHUB_WORKSPACE/kernel_files/silence_logs.py" . || exit 1
+          # 复查交给脚本自己：它只读文件内容行，不会被路径里的 kernelsu 字样干扰。
+          # 这里统计降级结果，确认确实动过手：一处 pr_debug 都没有说明没生效。
+          D=$(grep -rc "pr_debug(" drivers/kernelsu --include=*.c 2>/dev/null | awk -F: '{s+=$2} END{print s+0}')
+          echo "  降级为 pr_debug 的打印: $D 处"
+          test "$D" -ge "50" || { echo "ERROR: 只降级了 $D 处，静音没生效"; exit 1; }
+          # SUSFS 那 131 条也必须已经变成空宏
+          if [ -f fs/susfs.c ]; then
+            grep -q "define SUSFS_LOGI(fmt, ...)$" fs/susfs.c \
+              || echo "WARN: fs/susfs.c 里 SUSFS_LOGI 的空宏分支形态变了，确认 ENABLE_LOG 是否真的关掉"
+          fi
+          # /proc/kallsyms 的符号隐藏：上游 s_show() 里那三条规则漏了
+          # kernelsu_init / kernelsu_exit（不含 ksu_，也没有 susfs_/ksud 前缀）。
+          # 不补这一条，grep kernelsu /proc/kallsyms 仍能看到它们是 KSU 内核。
+          KF2="$GITHUB_WORKSPACE/kernel_files"
+          if [ -f "$KF2/fix_kallsyms_hide.py" ]; then
+            /usr/bin/env python3 "$KF2/fix_kallsyms_hide.py" . || exit 1
+            grep -q 'strstr(iter->name, "kernelsu")' kernel/kallsyms.c \
+              || { echo "ERROR: kallsyms 的 kernelsu 过滤规则没补上"; exit 1; }
+            echo "  /proc/kallsyms 符号隐藏已补齐（含 kernelsu_init / kernelsu_exit）"
+          else
+            echo "WARN: 缺 fix_kallsyms_hide.py，kernelsu_init 仍会出现在 /proc/kallsyms"
+          fi
+          echo "  ksu/susfs 日志静音完成，剩余带关键词打印 0 处"
 
       - name: ccache restore
         uses: actions/cache/restore@v4
