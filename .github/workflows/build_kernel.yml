@@ -434,21 +434,30 @@ jobs:
             echo "  SUSFS reboot 通道：四处已就位"
 
             # SUSFS 的 susfs_set_uname() 只把值存进缓冲区，真正替换返回值靠
-            # susfs_spoof_uname() 在 newuname 钩子里被调用。Nova 3.x 仓库里
+            # susfs_spoof_uname() 在 newuname 路径上被调用。Nova 3.x 仓库里
             # susfs_spoof_uname 一个调用点都没有（老版 KernelSU 在 ksu.c 里调过，
             # 改架构时去掉了），所以 dmesg 显示 ret: 0 但 uname -r 仍是真实值。
-            # 这一步把 CMD_SUSFS_SET_UNAME 接上 Nova 自己的 ksu_set_spoof_version()，
-            # 后者直接改写 init_uts_ns，uname 立刻反映新值。
+            #
+            # 注意落点：不能把联动塞进 reboot/prctl 的 kprobe 里调
+            # ksu_set_spoof_version()——那个函数第一件事是 down_write(&uts_sem)，
+            # kprobe 上下文抢占关闭，必然 BUG: scheduling while atomic 然后 panic。
+            # 正确落点是 newuname 的系统调用钩子，进程上下文里 copy_from_user、
+            # copy_to_user 允许睡眠；而 susfs_spoof_uname() 内部只有
+            # read_seqbegin/read_seqretry，纯自旋，两层都安全。
             python3 "$KF/fix_susfs_uname_spoof.py" . || exit 1
-            grep -q "KSU_SUSFS_UNAME_SPOOF" drivers/kernelsu/hook/syscall_event_bridge.c \
-              || { echo "ERROR: uname 联动没插进去"; exit 1; }
-            grep -q "ksu_set_spoof_version" drivers/kernelsu/hook/syscall_event_bridge.c \
-              || { echo "ERROR: 没调用 ksu_set_spoof_version"; exit 1; }
-            grep -q 'feature/uts_spoof.h' drivers/kernelsu/hook/syscall_event_bridge.c \
-              || { echo "ERROR: 缺 uts_spoof.h 头文件"; exit 1; }
+            grep -q "KSU_SUSFS_UNAME_SPOOF_HOOK" drivers/kernelsu/hook/syscall_event_bridge.c \
+              || { echo "ERROR: uname 钩子没插进去"; exit 1; }
+            grep -q "long __nocfi ksu_hook_susfs_newuname" drivers/kernelsu/hook/syscall_event_bridge.c \
+              || { echo "ERROR: newuname 钩子没有定义"; exit 1; }
+            grep -q "susfs_spoof_uname" drivers/kernelsu/hook/syscall_event_bridge.c \
+              || { echo "ERROR: 钩子里没调用 susfs_spoof_uname"; exit 1; }
+            grep -q "__NR_newuname" drivers/kernelsu/core/init.c \
+              || { echo "ERROR: newuname 钩子没注册"; exit 1; }
+            ! grep -q "ksu_set_spoof_version(__rel" drivers/kernelsu/hook/syscall_event_bridge.c \
+              || { echo "ERROR: 仍然存在 kprobe 里调 ksu_set_spoof_version 的写法，会 bootloop"; exit 1; }
             test "$(grep -c 'case CMD_SUSFS_SET_UNAME' drivers/kernelsu/hook/syscall_event_bridge.c)" = "2" \
               || { echo "ERROR: SET_UNAME 分支数不是 2"; exit 1; }
-            echo "  SUSFS uname 联动：三处已就位"
+            echo "  SUSFS uname 钩子：五处已就位"
           fi
           # susfs 扩展的 get 恒返回 0，管理器从那个字段读到的永远是「没有」。
           # 而 2.4.0 的 susfs_init() 只做 INIT_WORK 和打日志，没有任何可查询
