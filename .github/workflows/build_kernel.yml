@@ -585,6 +585,21 @@ jobs:
             grep -q 'strncmp(scon, "u:r:priv_app:", 13)' drivers/kernelsu/feature/selinux_hide.c \
               || { echo "ERROR: access 的 priv_app 域判断没插进去，或前缀长度写错了"; exit 1; }
             echo "  selinux_hide access 伪造范围已收窄（只对 su/ksu/priv_app）"
+            # su 启动后要 setexeccon("u:r:su:s0")，而 setexeccon 之前 libselinux
+            # 会先往 /sys/fs/selinux/context 写一次做预校验，拿回规范化结果。
+            # 旧实现用 backup_sepolicy 解析再把 sid 转回字符串，结果和运行时策略
+            # 对不上，app 拿它去 setexeccon 必失败，exec 随即被拒，报 error=13。
+            # 只要算得出来就会返回错的结果，所以「失败才回退」救不了，得整条放行。
+            python3 "$KF/fix_selinux_hide_context_passthrough.py" . || exit 1
+            grep -q "KSU_SELINUX_HIDE_CONTEXT_PASSTHROUGH" drivers/kernelsu/feature/selinux_hide.c \
+              || { echo "ERROR: context 放行没插进去"; exit 1; }
+            A3=$(grep -n "KSU_SELINUX_HIDE_CONTEXT_PASSTHROUGH" drivers/kernelsu/feature/selinux_hide.c | cut -d: -f1)
+            B3=$(grep -n "SECURITY__CHECK_CONTEXT" drivers/kernelsu/feature/selinux_hide.c | cut -d: -f1)
+            if [ -z "$A3" ] || [ -z "$B3" ] || [ "$A3" -ge "$B3" ]; then
+              echo "ERROR: context 放行位置不对 (A3=$A3 B3=$B3)"
+              exit 1
+            fi
+            echo "  selinux_hide context 整条放行已就位（$A3 < $B3）"
             grep -q "KSU_SELINUX_HIDE_FALLBACK_V2" drivers/kernelsu/feature/selinux_hide.c \
               || { echo "ERROR: selinux_hide 失败回退没插进去"; exit 1; }
             ! grep -q "return error2 ?: error" drivers/kernelsu/feature/selinux_hide.c \
