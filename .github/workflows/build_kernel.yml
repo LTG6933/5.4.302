@@ -517,6 +517,35 @@ jobs:
               exit 1
             fi
             echo "  selinux_hide 延后启用已就位（顺序 $A < $B）"
+
+            # 延后只是减少启动期的伤害，救不了根上的问题。
+            # my_write_context / my_write_access / my_setprocattr 这三个函数失败时
+            # 把错误直接抛给用户态：
+            #   length = ksu_avc_has_perm_compat(... COMPUTE_AV ...);
+            #   if (length) goto out;     <- out 里 return length
+            # 普通 app 对 security:security 不一定有 compute_av 权限，一失败
+            # /sys/fs/selinux/access 的查询就全错，libselinux 拿不到判定结果，
+            # su 整条链断掉，管理器报 Unable to create a shell。
+            # 而且 my_write_access 把 avd.seqno 硬写成 1，app 比对时还会认为
+            # 策略被改过，进一步加剧。
+            # 修法：失败时退回原始实现，隐藏照做，但不阻断用户态。
+            python3 "$KF/fix_selinux_hide_fallback.py" . || exit 1
+            grep -q "KSU_SELINUX_HIDE_FALLBACK_V2" drivers/kernelsu/feature/selinux_hide.c \
+              || { echo "ERROR: selinux_hide 失败回退没插进去"; exit 1; }
+            ! grep -q "return error2 ?: error" drivers/kernelsu/feature/selinux_hide.c \
+              || { echo "ERROR: setprocattr 仍把 backup 解析失败抛给用户态，root 会断"; exit 1; }
+            grep -q "return orig_access_write(file, buf, size);" drivers/kernelsu/feature/selinux_hide.c \
+              || { echo "ERROR: my_write_access 缺回退分支"; exit 1; }
+            grep -q "return orig_context_write(file, buf, size);" drivers/kernelsu/feature/selinux_hide.c \
+              || { echo "ERROR: my_write_context 缺回退分支"; exit 1; }
+            test "$(grep -c 'goto call_orig;' drivers/kernelsu/feature/selinux_hide.c)" -ge "8" \
+              || { echo "ERROR: setprocattr/setxattr 的失败分支没全部改成 goto call_orig"; exit 1; }
+            # installd 打标签（uid 0 + CAP_MAC_ADMIN）走的是隐藏路径，
+            # backup_sepolicy 缺新 context 时解析会失败。失败被抛回则标签没设上，
+            # 文件落到默认上下文，之后 exec 就是 error=13，su 二进制正是这样被打坏的。
+            test "$(grep -c 'KSU_SELINUX_HIDE_FALLBACK_V2' drivers/kernelsu/feature/selinux_hide.c)" = "6" \
+              || { echo "ERROR: 失败回退没有六处"; exit 1; }
+            echo "  selinux_hide 失败回退：三处已就位"
           fi
           # KPM 的 C 宏 CONFIG_KPM 只在 ifdef KBUILD_EXTMOD 里定义，即只有把
           # KSU 编成外部 .ko 才拿得到。我们是 CONFIG_KSU=y 编进 vmlinux，
