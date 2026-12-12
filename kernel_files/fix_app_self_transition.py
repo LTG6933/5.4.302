@@ -147,6 +147,17 @@ NEW = '''    /* KSU_APPDOMAIN_SELF_TRANSITION
      */
     ksu_allow(db, "untrusted_app", "shell_exec", "file", "execute");
     ksu_allow(db, "untrusted_app", "shell_exec", "file", "entrypoint");
+    /* 承接上段：_27 域也必须给 shell_exec 这两条
+     * 上两条只覆盖 untrusted_app。真机 catch：
+     *     Cannot run program "sh": error=13 Permission denied
+     *     java.lang.UNIXProcess.forkAndExec(Native Method)
+     * MT 管理器 targetSdk=28，实际域是 u:r:untrusted_app_27，
+     * 在 KSud 的元组里 untrusted_app 与 untrusted_app_27 是两个独立主体，
+     * 给了前者不等于给了后者。它执行 /system/bin/sh（shell_exec）时
+     * 仍然 EACCES，所以这两个域都要写。
+     */
+    ksu_allow(db, "untrusted_app_27", "shell_exec", "file", "execute");
+    ksu_allow(db, "untrusted_app_27", "shell_exec", "file", "entrypoint");
     /* KSU_APPDATA_EXECUTE
      * MT 管理器（域 u:r:untrusted_app_27）的终端模拟器把要执行的 shell
      * 解压到自己的私有数据目录下：
@@ -165,6 +176,10 @@ NEW = '''    /* KSU_APPDOMAIN_SELF_TRANSITION
      */
     ksu_allow(db, "untrusted_app_27", "app_data_file", "file", "execute");
     ksu_allow(db, "untrusted_app_27", "app_data_file", "file", "entrypoint");
+    /* 对称补齐：targetSdk >= 28 的 App 落在 untrusted_app 域时，
+     * 它执行自己私有目录里的 shell 同样需要这两条。 */
+    ksu_allow(db, "untrusted_app", "app_data_file", "file", "execute");
+    ksu_allow(db, "untrusted_app", "app_data_file", "file", "entrypoint");
 
     // allow all!
     ksu_allow(db, KERNEL_SU_DOMAIN, ALL, ALL, ALL);'''
@@ -205,12 +220,12 @@ def main():
         print('ERROR: KSU_SHELL_EXEC_ENTRYPOINT 标记数异常')
         return 1
     # 每条规则各出现一次
-    for need, want in (('"shell_exec", "file", "execute"', 1),
-                       ('"shell_exec", "file", "entrypoint"', 1),
+    for need, want in (('"shell_exec", "file", "execute"', 2),
+                       ('"shell_exec", "file", "entrypoint"', 2),
                        ('"apk_data_file", "file", "entrypoint"', 2),
                        ('"apk_data_file", "file", "execute"', 2),
-                       ('"app_data_file", "file", "execute"', 1),
-                       ('"app_data_file", "file", "entrypoint"', 1)):
+                       ('"app_data_file", "file", "execute"', 2),
+                       ('"app_data_file", "file", "entrypoint"', 2)):
         if s.count(need) != want:
             print('ERROR: %s 出现 %d 次（期望 %d）' % (need, s.count(need), want))
             return 1
