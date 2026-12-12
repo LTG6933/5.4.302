@@ -600,6 +600,28 @@ jobs:
               exit 1
             fi
             echo "  selinux_hide context 整条放行已就位（$A3 < $B3）"
+            # 上面四条都是 selinux_hide 内部的事，这条不一样：它补的是策略缺口。
+            # 关掉 avc_spoof 之后真机直接抓到：
+            #   avc: denied { transition } scontext=u:r:untrusted_app
+            #     tcontext=u:r:untrusted_app tclass=process
+            # 被拒的是域转换，不是执行权限。AOSP 的 app.te 里那条 transition
+            # 规则刻意排除了 appdomain，而 SukiSU 正式版把 ksud 随机改名塞进
+            # APK 的 lib/arm64，管理器 execve 它时正好踩在这个缺口上，
+            # 用户态就是 Cannot run program ".../libqcetmsgjuw.so": error=13。
+            python3 "$KF/fix_app_self_transition.py" . || exit 1
+            grep -q "KSU_APPDOMAIN_SELF_TRANSITION" drivers/kernelsu/selinux/rules.c \
+              || { echo "ERROR: app 域 self transition 没补上"; exit 1; }
+            grep -q 'ksu_allow(db, "appdomain", "appdomain", "process", "transition");' drivers/kernelsu/selinux/rules.c \
+              || { echo "ERROR: transition 规则没插进去"; exit 1; }
+            grep -q 'ksu_allow(db, "untrusted_app", "untrusted_app", "process", "transition");' drivers/kernelsu/selinux/rules.c \
+              || { echo "ERROR: untrusted_app 兜底规则没插进去"; exit 1; }
+            A4=$(grep -n "KSU_APPDOMAIN_SELF_TRANSITION" drivers/kernelsu/selinux/rules.c | cut -d: -f1)
+            B4=$(grep -n "allow all!" drivers/kernelsu/selinux/rules.c | head -1 | cut -d: -f1)
+            if [ -z "$A4" ] || [ -z "$B4" ] || [ "$A4" -ge "$B4" ]; then
+              echo "ERROR: transition 规则位置不对 (A4=$A4 B4=$B4)"
+              exit 1
+            fi
+            echo "  app 域 self transition 已补（$A4 < $B4）"
             grep -q "KSU_SELINUX_HIDE_FALLBACK_V2" drivers/kernelsu/feature/selinux_hide.c \
               || { echo "ERROR: selinux_hide 失败回退没插进去"; exit 1; }
             ! grep -q "return error2 ?: error" drivers/kernelsu/feature/selinux_hide.c \
