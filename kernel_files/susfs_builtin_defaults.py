@@ -1,0 +1,186 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""susfs_builtin_defaults.py —— 把 SUSFS 的运行时伪装默认值编进内核。
+
+背景
+----
+SUSFS 的伪装参数原本靠两个本地文件在开机时下发：
+    /data/adb/susfsctl
+    /data/adb/post-fs-data.d/susfs.sh
+或者由管理器写 /data/adb/susfs_config。这两处都不存在时，内核里的
+susfs_set_uname / susfs_add_sus_path_loop / susfs_add_sus_map
+一次都不会被调用，现象就是「管理器显示支持，但什么都没伪装」。
+
+这里把三批默认值直接写进内核初始化路径，开机即生效，不需要任何本地文件。
+
+三批内容
+--------
+1) uname 伪装
+   my_uname.release = 6.18.302-android17-8-Tingfeng
+   只改 uname(2) 的返回值，真实内核版本不动。version 段沿用真实的
+   utsname()->version，避免 /proc/version 里出现空串。
+
+2) 六条 sus_path_loop
+   只把路径字符串挂到 LH_SUS_PATH_LOOP 链表上，不做任何路径解析，
+   所以 device_initcall 阶段执行是安全的。真正的生效点由现有的
+   susfs_run_extra_works() 承担，它在 ksu_handle_setresuid() 时机跑，
+   那时 /data 已经挂载。
+
+3) 四条 sus_map
+   需要对目标路径做 kern_path() 拿到真实 inode，再给 i_mapping 打
+   AS_FLAGS_SUS_MAP 标记。device_initcall 时 /data 还没挂载，kern_path
+   必然失败，所以这批放进同一个 work 里执行，并且只做一次。
+
+插入点
+------
+A. susfs_init() 里 INIT_WORK(...) 之后：设 uname + 挂六条 sus_path_loop
+B. susfs_run_extra_works() 里 SUS_PATH 块之后：四条 sus_map，带 done 标志
+
+幂等：文件里已有 MARK 就直接跳过。
+"""
+
+import io
+import os
+import sys
+
+MARK = 'KSU_SUSFS_BUILTIN_DEFAULTS'
+TARGET = 'fs/susfs.c'
+
+# ---- A: susfs_init 里的插入 ----
+ANCHOR_INIT = '''	INIT_WORK(&susfs_extra_works, susfs_run_extra_works);
+'''
+
+BUILTIN_INIT = '''	INIT_WORK(&susfs_extra_works, susfs_run_extra_works);
+	/* ==== KSU_SUSFS_BUILTIN_DEFAULTS ====
+	 * 下面三批默认值写死在内核里，开机即生效，不依赖
+	 * /data/adb/susfsctl 与 /data/adb/post-fs-data.d/susfs.sh。
+	 * 详细说明见 kernel_files/susfs_builtin_defaults.py 文件头。
+	 */
+#ifdef CONFIG_KSU_SUSFS_SPOOF_UNAME
+	{
+		write_seqlock(&susfs_uname_seqlock);
+		strscpy(my_uname.release, "6.18.302-android17-8-Tingfeng", __NEW_UTS_LEN);
+		strscpy(my_uname.version, utsname()->version, __NEW_UTS_LEN);
+		write_sequnlock(&susfs_uname_seqlock);
+		static_branch_enable(&susfs_is_uname_spoof_buffer_set);
+		SUSFS_LOGI("builtin uname spoof: '%s' '%s'\\n",
+				my_uname.release, my_uname.version);
+	}
+#endif // #ifdef CONFIG_KSU_SUSFS_SPOOF_UNAME
+#ifdef CONFIG_KSU_SUSFS_SUS_PATH
+	{
+		static const char * const builtin_loop_paths[] = {
+			"/data/adb",
+			"/data/local",
+			"/data/media/0/Android/data/bin.mt.plus",
+			"/debug_ramdisk",
+			"/proc/mounts",
+			"/sys/kernel/tracing",
+		};
+		int bi;
+		for (bi = 0; bi < (int)ARRAY_SIZE(builtin_loop_paths); bi++) {
+			struct st_susfs_sus_path_list *bl;
+			bl = kzalloc(sizeof(*bl), GFP_KERNEL);
+			if (!bl)
+				continue;
+			strscpy(bl->info.target_pathname, builtin_loop_paths[bi],
+					SUSFS_MAX_LEN_PATHNAME - 1);
+			strscpy(bl->target_pathname, builtin_loop_paths[bi],
+					SUSFS_MAX_LEN_PATHNAME - 1);
+			INIT_LIST_HEAD(&bl->list);
+			mutex_lock(&susfs_mutex_lock_sus_path);
+			list_add_tail_rcu(&bl->list, &LH_SUS_PATH_LOOP);
+			mutex_unlock(&susfs_mutex_lock_sus_path);
+		}
+		SUSFS_LOGI("builtin sus_path_loop: %d entries queued\\n",
+				(int)ARRAY_SIZE(builtin_loop_paths));
+	}
+#endif // #ifdef CONFIG_KSU_SUSFS_SUS_PATH
+'''
+
+# ---- B: susfs_run_extra_works 里的插入 ----
+ANCHOR_WORK = '''#ifdef CONFIG_KSU_SUSFS_SUS_PATH
+	susfs_run_sus_path_loop();
+#endif // #ifdef CONFIG_KSU_SUSFS_SUS_PATH
+'''
+
+BUILTIN_WORK = ANCHOR_WORK + '''#ifdef CONFIG_KSU_SUSFS_SUS_MAP
+	{
+		static bool builtin_map_done;
+		if (!builtin_map_done) {
+			static const char * const builtin_map_paths[] = {
+				"/data/adb/",
+				"/data/local/",
+				"/dev/mnt/",
+				"/vendor/bin/",
+			};
+			int mi;
+			builtin_map_done = true;
+			for (mi = 0; mi < (int)ARRAY_SIZE(builtin_map_paths); mi++) {
+				struct path mpath;
+				struct inode *minode;
+				if (kern_path(builtin_map_paths[mi], LOOKUP_FOLLOW, &mpath))
+					continue;
+				minode = d_backing_inode(mpath.dentry);
+				if (minode && minode->i_mapping)
+					set_bit(AS_FLAGS_SUS_MAP, &minode->i_mapping->flags);
+				path_put(&mpath);
+			}
+			SUSFS_LOGI("builtin sus_map: applied %d entries\\n",
+					(int)ARRAY_SIZE(builtin_map_paths));
+		}
+	}
+#endif // #ifdef CONFIG_KSU_SUSFS_SUS_MAP
+'''
+
+
+def main():
+    if len(sys.argv) != 2:
+        print('用法: %s <kernel_root>' % sys.argv[0])
+        return 2
+    p = os.path.join(sys.argv[1], TARGET)
+    if not os.path.isfile(p):
+        print('ERROR: 缺文件 %s' % p)
+        return 1
+    with io.open(p, encoding='utf-8') as f:
+        s = f.read()
+    if MARK in s:
+        print('%s: 已打过，跳过' % TARGET)
+        return 0
+
+    n_init = s.count(ANCHOR_INIT)
+    if n_init != 1:
+        print('ERROR: susfs_init 锚点出现 %d 次（期望 1）' % n_init)
+        return 1
+    n_work = s.count(ANCHOR_WORK)
+    if n_work != 1:
+        print('ERROR: susfs_run_extra_works 锚点出现 %d 次（期望 1）' % n_work)
+        return 1
+
+    s = s.replace(ANCHOR_INIT, BUILTIN_INIT, 1)
+    s = s.replace(ANCHOR_WORK, BUILTIN_WORK, 1)
+
+    if s.count(MARK) != 1:
+        print('ERROR: 插入后 MARK 出现 %d 次（期望 1）' % s.count(MARK))
+        return 1
+    for need in ('6.18.302-android17-8-Tingfeng',
+                 '"builtin sus_path_loop',
+                 '"builtin sus_map',
+                 'LH_SUS_PATH_LOOP, bl->list'.split(',')[0]):
+        if need not in s:
+            print('ERROR: 插入后找不到 %s' % need)
+            return 1
+    for path in ('"/data/adb"', '"/data/media/0/Android/data/bin.mt.plus"',
+                 '"/sys/kernel/tracing"', '"/dev/mnt/"', '"/vendor/bin/"'):
+        if path not in s:
+            print('ERROR: 插入后找不到路径 %s' % path)
+            return 1
+
+    with io.open(p, 'w', encoding='utf-8') as f:
+        f.write(s)
+    print('%s: 已写入内置默认值（uname + 6 条 sus_path_loop + 4 条 sus_map）' % TARGET)
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

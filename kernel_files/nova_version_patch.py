@@ -26,6 +26,10 @@ def main():
         print('用法: nova_version_patch.py <Kbuild|Makefile> <sha> <branch>')
         return 2
     p, sha, br = sys.argv[1], sys.argv[2], sys.argv[3]
+    # 分支段固定成 Tingfeng：不管源码是从哪个仓库、哪个分支拉下来的，
+    # @ 后面一律显示 Tingfeng。前面的 v<VERSION_TAG>-<sha> 保持原样，
+    # 它反映真实的 Nova 提交，用于对齐上游。
+    br = 'Tingfeng'
     if not os.path.exists(p):
         print('ERROR: 找不到 %s' % p)
         return 1
