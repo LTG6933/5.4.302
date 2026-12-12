@@ -304,7 +304,7 @@ jobs:
           if [ -f "$KF/fix_tree.py" ]; then
             python3 "$KF/fix_tree.py" . || exit 1
           fi
-      - name: Integrate SukiSU-Nova
+      - name: Integrate SukiSU-Nova (1/3 clone + swap)
         run: |
           set -e
           cd kernel
@@ -366,6 +366,16 @@ jobs:
             echo "  已带上 uapi/：include/$(ls drivers/kernelsu/include/uapi | wc -l) 项 + 根 $(ls drivers/kernelsu/uapi | wc -l) 项"
           else
             echo "  WARN: 仓库根目录没有 uapi/"
+          fi
+          fi
+      - name: Integrate SukiSU-Nova (2/3 5.4 fixes + syscall channels)
+        run: |
+          set -e
+          cd kernel
+          KF="$GITHUB_WORKSPACE/kernel_files"
+          if [ "${{ inputs.use_tree_ksu }}" = "true" ]; then
+            echo "  use_tree_ksu=true：保留树自带 KernelSU，跳过 Nova 补丁"
+            exit 0
           fi
           # 全量静态审计：把整棵 Nova 源码里所有 5.5+ API 的用法列出来，
           # 并标记每一处处于「>= 5.x 版本守卫」里还是「裸的」，裸的就是一定会编不过的地方
@@ -502,6 +512,21 @@ jobs:
           # shell。运行中手动打开不坏，因为启动期标签早已落盘。
           # feature 自动应用落在 post-fs-data 阶段，正好在启动期，所以重启必废。
           # 这里把启用延到 boot_completed，对齐手动打开那一刻。
+      - name: Integrate SukiSU-Nova (3/3 selinux_hide + kpm)
+        run: |
+          set -e
+          cd kernel
+          KF="$GITHUB_WORKSPACE/kernel_files"
+          if [ "${{ inputs.use_tree_ksu }}" = "true" ]; then
+            echo "  use_tree_ksu=true：保留树自带 KernelSU，跳过 Nova 补丁"
+            exit 0
+          fi
+          # GitHub 每个 step 是独立 shell，Step 1 里算出的 NOVA_SHA / NOVA_BR 传不下来，
+          # 而 nova_version_patch.py 要用它们改版本戳，这里重新取一次。
+          NOVA_SRC="${RUNNER_TEMP}/nova-src"
+          NOVA_SHA=$(git -C "$NOVA_SRC" rev-parse --short=8 HEAD 2>/dev/null || echo unknown)
+          NOVA_BR=$(git -C "$NOVA_SRC" rev-parse --abbrev-ref HEAD 2>/dev/null || echo unknown)
+          echo "  Nova 上游（本 step 重建）: $NOVA_SHA @ $NOVA_BR"
           if [ "${{ inputs.apply_ksu }}" = "true" ]; then
             python3 "$KF/fix_selinux_hide_defer.py" . || exit 1
             grep -q "KSU_SELINUX_HIDE_DEFER" drivers/kernelsu/feature/selinux_hide.c \
@@ -674,7 +699,6 @@ jobs:
             fi
           fi
           grep -m1 "VERSION_BASE" drivers/kernelsu/Makefile || true
-          fi
       - name: SUSFS Kconfig, defconfig, MTD and mtdoops
         run: |
           set -e
