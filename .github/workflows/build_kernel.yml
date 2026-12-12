@@ -451,8 +451,16 @@ jobs:
               || { echo "ERROR: newuname 钩子没有定义"; exit 1; }
             grep -q "susfs_spoof_uname" drivers/kernelsu/hook/syscall_event_bridge.c \
               || { echo "ERROR: 钩子里没调用 susfs_spoof_uname"; exit 1; }
-            grep -q "__NR_newuname" drivers/kernelsu/core/init.c \
-              || { echo "ERROR: newuname 钩子没注册"; exit 1; }
+            # susfs_spoof_uname() 内部不做条件判断，会无条件把 my_uname 覆盖进去，
+            # 而 my_uname 初值全零。开机早期 set-uname 还没跑，少了这层判断就会
+            # 把 uname -r 清成空字符串，连带影响系统。必须有 static key 门。
+            grep -q "static_key_enabled(&susfs_is_uname_spoof_buffer_set.key)" \
+              drivers/kernelsu/hook/syscall_event_bridge.c \
+              || { echo "ERROR: 缺少 static_key 判断，开机会把 uname 清空"; exit 1; }
+            grep -q "__NR_uname" drivers/kernelsu/core/init.c \
+              || { echo "ERROR: newuname 钩子没注册（__NR_uname）"; exit 1; }
+            ! grep -q "ksu_register_syscall_hook(__NR_newuname" drivers/kernelsu/core/init.c \
+              || { echo "ERROR: __NR_newuname 在 5.4 源码里不存在，会编译失败"; exit 1; }
             ! grep -q "ksu_set_spoof_version(__rel" drivers/kernelsu/hook/syscall_event_bridge.c \
               || { echo "ERROR: 仍然存在 kprobe 里调 ksu_set_spoof_version 的写法，会 bootloop"; exit 1; }
             test "$(grep -c 'case CMD_SUSFS_SET_UNAME' drivers/kernelsu/hook/syscall_event_bridge.c)" = "2" \
