@@ -1164,6 +1164,15 @@ jobs:
                    CONFIG_KSU_SUSFS_SUS_KSTAT CONFIG_KSU_SUSFS_SUS_MAP CONFIG_KSU_SUSFS_OPEN_REDIRECT; do
             grep -q "^$k=y" out/.config || { echo "missing $k"; exit 1; }
           done
+          # CONFIG_MODULE_FORCE_LOAD 决定 try_to_force_load() 的返回值：
+          # 未开时它直接 return -ENOEXEC，一行日志都不打，insmod 显示
+          # Exec format error 而 dmesg 全空。原移植内核该值就是 y。
+          # 这里在 make 之后直接查 .config，写盘没生效时立刻失败。
+          grep -q "^CONFIG_MODULE_FORCE_LOAD=y" out/.config \
+            || { echo "ERROR: CONFIG_MODULE_FORCE_LOAD 没进 .config，模块会被静默拒载"; exit 1; }
+          grep -q "^CONFIG_MODVERSIONS=y" out/.config \
+            || { echo "ERROR: CONFIG_MODVERSIONS 没进 .config，vermagic 第二段会缺 modversions"; exit 1; }
+          echo "  CONFIG_MODULE_FORCE_LOAD=y / CONFIG_MODVERSIONS=y 已确认"
           echo "config OK"
 
       - name: Disable 5.4 usr/include hdrtest
