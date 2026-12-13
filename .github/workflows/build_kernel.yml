@@ -928,15 +928,22 @@ jobs:
             # UTS_RELEASE 退回裸 5.4.302，同样对不上。
             # 用户态看到的 uname 走 SUSFS 伪装，与这里无关，互不干扰。
             OPTS="CONFIG_LOCALVERSION=\"-qgki-odin-QiuChenly\""
-            # check_modinfo() 里 get_modinfo(info,"vermagic") 取不到值时走
-            #     try_to_force_load(mod, "bad vermagic")
-            # 而 try_to_force_load 在 CONFIG_MODULE_FORCE_LOAD 未开时直接
-            #     return -ENOEXEC;
-            # 一行日志都不打。这正是自编内核 insmod 任何 .ko 都报
-            # Exec format error、dmesg 却全空的成因。打开这一项之后该分支
-            # 返回 0，模块继续加载并打出 force loading module 便于追踪。
-            # 同时让 insmod -f / rmmod -f 在调试时可用。
-            OPTS="$OPTS CONFIG_MODULE_FORCE_LOAD=y"
+            # 曾经在这里注入 CONFIG_MODULE_FORCE_LOAD=y：原移植内核该值为 y，
+            # 靠它把 vermagic 不匹配的 vendor 模块强行拉进来（taint=F 就是它留的）。
+            # 但实测证明这一项在 5.4.302 这棵树上会直接卡死开机第一屏：
+            #   #141（无此项）能正常启动；#145（有此项）卡屏，有震动、不进第二屏、
+            #   不自动重启；sda15 的 mtdoops 里最新一条仍是 2024 年的旧记录，
+            #   说明崩在 panic() 而不是进程态 oops —— panic() 会
+            #   local_irq_disable + smp_send_stop，mtdoops 根本来不及落盘。
+            # 原因是强制加载只绕过 vermagic，绕过不了 __versions 的 CRC 比对；
+            # vendor 那批 .ko 是移植作者用他自己的 5.4.302 树编的，符号 CRC 与本树
+            # 不一致，模块 init 阶段调用导出符号就跳到错误偏移，当场 panic。
+            # 原移植内核一样是 5.4：它显示 5.10.302 只是改了 UTS_RELEASE 的字面串，
+            # 内核本体与 vendor 模块同属 5.4.302 一代，符号 CRC 天然一致，
+            # 所以那个 FORCE_LOAD 在它身上根本用不到 CRC 这一关。
+            # 本树是 xiaomi_kernel_odin_bpf 的 exp/sukisu-nova，与移植作者的构建树
+            # 不是同一棵，CRC 才可能对不上 —— 差异来自树不同，与版本号无关。
+            # 所以这一项保持关闭，模块加载问题改从符号 CRC 对齐上解决。
             if [ "${{ inputs.apply_ksu }}" = "true" ]; then
               # CONFIG 项与"是否覆盖文件"解耦：树内已集成 SUSFS 时，文件不覆盖但开关照开
               # KSU 基础项（任何情况都要）
@@ -1001,9 +1008,11 @@ jobs:
             # CONFIG_LOCALVERSION="-11509ce9"，不清掉就跟新值并存，
             # make olddefconfig 取哪一条不确定，UTS_RELEASE 可能仍是旧串。
             sed -i '/^CONFIG_LOCALVERSION=/d' "$DFC"
-            # 同上，先删旧值再追加，避免与 defconfig 原有条目并存导致取值不确定
-            sed -i '/^CONFIG_MODULE_FORCE_LOAD/d' "$DFC"
+            # 确保 FORCE_LOAD 保持关闭：删掉可能存在的开启行后显式写 not set。
+            # 原因见上面 OPTS 那段注释：#145 打开它直接卡死开机第一屏。
+            sed -i '/^CONFIG_MODULE_FORCE_LOAD=y/d' "$DFC"
             sed -i '/^# CONFIG_MODULE_FORCE_LOAD is not set/d' "$DFC"
+            echo '# CONFIG_MODULE_FORCE_LOAD is not set' >> "$DFC"
             for opt in $OPTS; do echo "$opt" >> "$DFC"; done
             # profile 里明确不开的项，必须写 "# ... is not set"，否则 Kconfig 的
             # default y 会把它们重新打开，等于分层没生效。
@@ -1379,16 +1388,24 @@ jobs:
           # CONFIG_MODVERSIONS：它决定 same_magic() 的 has_crcs 判据，
           # 掉了会让模块的 __versions 节对不上。
           # CONFIG_LOCALVERSION：UTS_RELEASE 第一段的来源。
-          for kv in CONFIG_MODULE_FORCE_LOAD=y CONFIG_MODVERSIONS=y CONFIG_MODULES=y; do
+          for kv in CONFIG_MODVERSIONS=y CONFIG_MODULES=y CONFIG_MODULE_UNLOAD=y; do
             grep -q "^$kv$" out/.config \
-              || { echo "ERROR: $kv 没进 out/.config，模块会被静默拒载" >&2; exit 1; }
+              || { echo "ERROR: $kv 没进 out/.config，模块链路会断" >&2; exit 1; }
           done
+          # CONFIG_MODULE_FORCE_LOAD 必须是关闭状态。开着会让 vendor 那批
+          # 符号 CRC 与本树不一致的模块被强行载入，init 阶段跳到错误偏移，
+          # panic() 直接卡死开机第一屏（#145 实测）。
+          if grep -q "^CONFIG_MODULE_FORCE_LOAD=y" out/.config; then
+            echo "ERROR: CONFIG_MODULE_FORCE_LOAD 被打开了，会卡死开机第一屏" >&2
+            exit 1
+          fi
+          echo "  FORCE_LOAD 已确认关闭（避免强制载入不匹配模块导致 panic）"
           if ! grep -q '^CONFIG_LOCALVERSION="-qgki-odin-QiuChenly"$' out/.config; then
             echo "ERROR: CONFIG_LOCALVERSION 没进 out/.config，UTS_RELEASE 会对不上" >&2
             grep -E "^CONFIG_LOCALVERSION" out/.config || true
             exit 1
           fi
-          echo "  MODULE_FORCE_LOAD / MODVERSIONS / MODULES / LOCALVERSION 四项已确认"
+          echo "  MODVERSIONS / MODULES / MODULE_UNLOAD / LOCALVERSION 已确认，FORCE_LOAD 保持关闭"
           if grep -q "^CONFIG_DEBUG_INFO_BTF=y" out/.config; then
             if command -v pahole >/dev/null 2>&1; then
               echo "pahole 可用: $(pahole --version 2>/dev/null || echo unknown)"
