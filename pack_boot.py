@@ -42,6 +42,45 @@ PAGE = 4096
 MAGIC = b'ANDROID!'
 OFF_KERNEL_SIZE = 8
 OFF_RAMDISK_SIZE = 12
+OFF_HEADER_VERSION = 0x28
+
+# 往 cmdline 里注入的参数。
+#
+# force_feature=selinux_hide:0 —— 开机时把 KSU 的 selinux_hide 特性强制关掉。
+# 它 hook 了 selinux_setprocattr，MT 管理器启动终端子进程时写
+# /proc/self/attr/current 切域，被这个 hook 伪造成别的值，子进程实际域和
+# 它以为的不一致，exec bash 就失败。真机表现：MT 终端报
+#   CANNOT LINK EXECUTABLE "bash": library "libandroid-support.so" not found
+# 而管理器里那个「隐藏 SELinux 修改」开关关掉就恢复正常 —— 关开关就是
+# 这个参数的运行时版本，但重启后管理器可能又把它打开，所以写进 cmdline 锁死。
+INJECT_CMDLINE = 'force_feature=selinux_hide:0'
+
+
+def cmdline_region(header):
+    """按 header_version 返回 (偏移, 长度)。
+
+    v0/v1/v2: cmdline @0x40 长 512，另有 extra_cmdline @0x260 长 1024
+    v3      : cmdline @0x2C 长 1536
+    """
+    ver = struct.unpack_from('<I', header, OFF_HEADER_VERSION)[0]
+    if ver >= 3:
+        return 0x2C, 1536, ver
+    return 0x40, 512, ver
+
+
+def inject_cmdline(header, extra):
+    """把 extra 追加到 cmdline 尾部，幂等：已经有就不重复写。"""
+    off, size, ver = cmdline_region(header)
+    raw = bytes(header[off:off + size]).split(b'\0')[0].decode('utf-8', 'replace')
+    if extra in raw.split():
+        return raw, None
+    merged = (raw + ' ' + extra).strip()
+    enc = merged.encode('utf-8')
+    if len(enc) >= size:
+        return None, 'cmdline 区只有 %d 字节，differ %d 字节放不下' % (size, len(enc))
+    header[off:off + size] = b'\0' * size
+    header[off:off + len(enc)] = enc
+    return merged, None
 
 
 def main():
@@ -82,6 +121,11 @@ def main():
     header = bytearray(base[:PAGE])
     struct.pack_into('<I', header, OFF_KERNEL_SIZE, len(image))
 
+    merged, cerr = inject_cmdline(header, INJECT_CMDLINE)
+    if cerr:
+        print('ERROR: %s' % cerr)
+        return 1
+
     with open(out_path, 'wb') as f:
         f.write(header)
         f.write(image)
@@ -92,6 +136,7 @@ def main():
     print('  旧 kernel   : %d B' % old_ksize)
     print('  新 kernel   : %d B (%+d)' % (len(image), len(image) - old_ksize))
     print('  内核段之后  : %d B（padding+ramdisk+尾部，整体平移）' % len(rest))
+    print('  cmdline     : %s' % merged)
     print('  输出        : %s (%d B)' % (out_path, total))
 
     # 自检：重新打开逐项比对
@@ -110,6 +155,10 @@ def main():
         errs.append('内核段之后的内容不一致')
     if len(out) != total:
         errs.append('输出长度不符')
+    coff, csize, _ver = cmdline_region(out)
+    got = bytes(out[coff:coff + csize]).split(b'\0')[0].decode('utf-8', 'replace')
+    if INJECT_CMDLINE not in got.split():
+        errs.append('cmdline 里没有 %s' % INJECT_CMDLINE)
     # ramdisk 的 gzip 流必须能在输出里原样找到并解压
     pos = out.find(rest, PAGE + len(image))
     if pos < 0:
@@ -118,7 +167,8 @@ def main():
         print('ERROR: 自检未通过 -> %s' % '; '.join(errs))
         return 1
     print('  自检通过：kernel_size=%d ramdisk_size=%d 段边界自洽，'
-          '内核段之后 %d B 逐字节一致' % (len(image), rsize, len(rest)))
+          '内核段之后 %d B 逐字节一致，cmdline 已注入 force_feature'
+          % (len(image), rsize, len(rest)))
     return 0
 
 
