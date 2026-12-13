@@ -227,17 +227,32 @@ jobs:
               || { echo "ERROR: uname version 没写进去"; exit 1; }
             grep -q "static_branch_enable(&susfs_is_uname_spoof_buffer_set)" fs/susfs.c \
               || { echo "ERROR: uname spoof static key 没打开，newuname hook 不会替换"; exit 1; }
-            test "$(grep -c 'builtin_loop_paths\[' fs/susfs.c)" -ge 3 \
-              || { echo "ERROR: sus_path_loop 的六条路径没写进去"; exit 1; }
-            grep -q '"/data/media/0/Android/data/bin.mt.plus"' fs/susfs.c \
+            test "$(grep -c 'builtin_loop_paths\[' fs/susfs.c)" -ge 2 \
+              || { echo "ERROR: sus_path_loop 的路径没写进去"; exit 1; }
+            # 四条保留项必须在
+            grep -q '"/data/adb"' fs/susfs.c \
+              && grep -q '"/data/local"' fs/susfs.c \
+              && grep -q '"/debug_ramdisk"' fs/susfs.c \
               && grep -q '"/sys/kernel/tracing"' fs/susfs.c \
-              || { echo "ERROR: sus_path_loop 路径清单不完整"; exit 1; }
+              || { echo "ERROR: sus_path_loop 四条保留路径缺失"; exit 1; }
+            # 两条误加的必须不在。/proc/mounts 是 procfs 伪文件，SUSFS 另有
+            # sus_mount / mount_hide 专门处理它，挂在 sus_path_loop 上会做循环
+            # 挂载，读 /proc/mounts 的程序拿到的内容变形，bash 启动靠它建路径
+            # 判断，MT 终端会断在这一步。
+            # /data/media/0/Android/data/bin.mt.plus 在原 boot 下是空目录，
+            # MT 的真实 shell 在 /data/data/bin.mt.plus 下，跟这条无关。
+            if grep -q '^[[:space:]]*"/proc/mounts",' fs/susfs.c; then
+              echo "ERROR: /proc/mounts 仍在 sus_path_loop 里" >&2; exit 1
+            fi
+            if grep -q '^[[:space:]]*"/data/media/0/Android/data/bin.mt.plus",' fs/susfs.c; then
+              echo "ERROR: /data/media/0/Android/data/bin.mt.plus 仍在 sus_path_loop 里" >&2; exit 1
+            fi
             # builtin_map_paths 在源码里只出现两处：定义一次、kern_path 引用一次
             test "$(grep -c 'builtin_map_paths\[' fs/susfs.c)" -ge 2 \
               || { echo "ERROR: sus_map 的四条路径没写进去"; exit 1; }
             grep -q '"/dev/mnt/"' fs/susfs.c && grep -q '"/vendor/bin/"' fs/susfs.c \
               || { echo "ERROR: sus_map 路径清单不完整"; exit 1; }
-            echo "  susfs 内置默认值已就位（uname + 6 loop + 4 map）"
+            echo "  susfs 内置默认值已就位（uname + 4 loop + 4 map）"
             # 关掉 ENABLE_LOG 之后 #else 分支缺 SUSFS_LOGI_RL / SUSFS_LOGE_RL，
             # 而源码里有 4 处调用，不补就是未定义标识符，编译直接失败。
             python3 "$KF/fix_susfs_log_macros.py" . || exit 1
