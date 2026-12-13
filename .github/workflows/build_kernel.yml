@@ -1164,15 +1164,11 @@ jobs:
                    CONFIG_KSU_SUSFS_SUS_KSTAT CONFIG_KSU_SUSFS_SUS_MAP CONFIG_KSU_SUSFS_OPEN_REDIRECT; do
             grep -q "^$k=y" out/.config || { echo "missing $k"; exit 1; }
           done
-          # CONFIG_MODULE_FORCE_LOAD 决定 try_to_force_load() 的返回值：
-          # 未开时它直接 return -ENOEXEC，一行日志都不打，insmod 显示
-          # Exec format error 而 dmesg 全空。原移植内核该值就是 y。
-          # 这里在 make 之后直接查 .config，写盘没生效时立刻失败。
-          grep -q "^CONFIG_MODULE_FORCE_LOAD=y" out/.config \
-            || { echo "ERROR: CONFIG_MODULE_FORCE_LOAD 没进 .config，模块会被静默拒载"; exit 1; }
-          grep -q "^CONFIG_MODVERSIONS=y" out/.config \
-            || { echo "ERROR: CONFIG_MODVERSIONS 没进 .config，vermagic 第二段会缺 modversions"; exit 1; }
-          echo "  CONFIG_MODULE_FORCE_LOAD=y / CONFIG_MODVERSIONS=y 已确认"
+          # 注意：本步骤整块带 if: false，属于废弃分支，实际不执行。
+          # defconfig 的真实处理在 "SUSFS Kconfig, defconfig, MTD and mtdoops"，
+          # out/.config 要到 Build kernel 里的 mkv 才生成。
+          # CONFIG_MODULE_FORCE_LOAD / CONFIG_MODVERSIONS 的校验放在
+          # Build kernel 的 defconfig 分支之后，那里才是 .config 真实存在的位置。
           echo "config OK"
 
       - name: Disable 5.4 usr/include hdrtest
@@ -1374,6 +1370,25 @@ jobs:
               exit 1
             fi
           fi
+          # out/.config 到这里才真实存在。这里查三项，任何一项没进 .config
+          # 都立刻失败，不留到刷机后才发现。
+          # CONFIG_MODULE_FORCE_LOAD：未开时 check_modinfo 里
+          #   if (!modmagic) { err = try_to_force_load(...); if (err) return err; }
+          # 会直接 return -ENOEXEC，一行日志都不打，用户态显示
+          # Exec format error 而 dmesg 全空。原移植内核该值就是 y。
+          # CONFIG_MODVERSIONS：它决定 same_magic() 的 has_crcs 判据，
+          # 掉了会让模块的 __versions 节对不上。
+          # CONFIG_LOCALVERSION：UTS_RELEASE 第一段的来源。
+          for kv in CONFIG_MODULE_FORCE_LOAD=y CONFIG_MODVERSIONS=y CONFIG_MODULES=y; do
+            grep -q "^$kv$" out/.config \
+              || { echo "ERROR: $kv 没进 out/.config，模块会被静默拒载" >&2; exit 1; }
+          done
+          if ! grep -q '^CONFIG_LOCALVERSION="-qgki-odin-QiuChenly"$' out/.config; then
+            echo "ERROR: CONFIG_LOCALVERSION 没进 out/.config，UTS_RELEASE 会对不上" >&2
+            grep -E "^CONFIG_LOCALVERSION" out/.config || true
+            exit 1
+          fi
+          echo "  MODULE_FORCE_LOAD / MODVERSIONS / MODULES / LOCALVERSION 四项已确认"
           if grep -q "^CONFIG_DEBUG_INFO_BTF=y" out/.config; then
             if command -v pahole >/dev/null 2>&1; then
               echo "pahole 可用: $(pahole --version 2>/dev/null || echo unknown)"
