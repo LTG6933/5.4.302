@@ -117,12 +117,31 @@ def patch_selinux(root):
 
 MODULE_FORCE = '''
 	/*
-	 * OS4 移植适配：内核版本（5.4.298/302）与 vendor 模块的 vermagic 不一致时
-	 * 5.4 默认拒绝加载。这里强制忽略 modversions CRC 和 vermagic，
-	 * 让 ramdisk 里的 vendor 模块能在任意 5.4.x 内核上加载。
+	 * 这里曾经硬插 MODULE_INIT_IGNORE_MODVERSIONS 与 MODULE_INIT_IGNORE_VERMAGIC
+	 * 两个 flag，目的是「让任意 5.4.x 内核都能加载 vendor 模块」，
+	 * 实际上把两道校验全废掉了，后果分两层：
+	 *
+	 * 1) 忽略 vermagic 让 check_modinfo() 第一行就把 modmagic 置 NULL，
+	 *    直接跳进 try_to_force_load()。FORCE_LOAD 开时返回 0、模块照载，
+	 *    只在 taint 里留个 F；FORCE_LOAD 关时返回 -ENOEXEC，一行日志都不打，
+	 *    用户态只看到 Exec format error，dmesg 全空 —— 极难定位。
+	 *
+	 * 2) 忽略 modversions 把 info->index.vers 置 0，check_version() 的
+	 *    CRC 比对整条跳过。于是 2026-09-02 那批 5.4.259 的旧模块
+	 *    （exfat.ko / cameralog.ko / bootinfo.ko）也能被塞进内核，
+	 *    运行时调用错位符号，panic() 里 local_irq_disable + smp_send_stop，
+	 *    mtdoops 来不及落盘，表现为卡开机第一屏、无任何崩溃记录。
+	 *
+	 * 这两道校验本来该做的事，本树的模块完全满足：
+	 * camera.ko（2026-12-04 10:44，与原移植内核同批）的 .modinfo 里
+	 * vermagic=5.4.302-qgki-odin-QiuChenly SMP preempt mod_unload modversions aarch64，
+	 * 与本树 UTS_RELEASE + SMP + PREEMPT + MODULE_UNLOAD + MODVERSIONS +
+	 * MODULE_ARCH_VERMAGIC("aarch64") 逐字相同，same_magic() 返回 MATCH；
+	 * 同名符号的 genksyms CRC 也与本树一致。所以不需要任何绕过。
+	 *
+	 * 撤掉之后：匹配的模块走正常路径加载（taint 里不会再有 F），
+	 * 不匹配的旧模块被如实拒绝，而不是被硬塞进来把内核带崩。
 	 */
-	flags |= MODULE_INIT_IGNORE_MODVERSIONS;
-	flags |= MODULE_INIT_IGNORE_VERMAGIC;
 '''
 
 
@@ -133,7 +152,11 @@ def patch_module_check(root):
         return 0
     src = open(p, encoding='utf-8', errors='replace').read()
     if 'flags |= MODULE_INIT_IGNORE_VERMAGIC' in src:
-        print('  module.c: 强制忽略版本校验已存在，跳过')
+        # 旧版补丁留下的强制忽略，必须清掉，否则所有模块都走 force 路径
+        src = src.replace('\tflags |= MODULE_INIT_IGNORE_MODVERSIONS;\n', '')
+        src = src.replace('\tflags |= MODULE_INIT_IGNORE_VERMAGIC;\n', '')
+        open(p, 'w', encoding='utf-8').write(src)
+        print('  module.c: 已清掉强制忽略 modversions/vermagic 的旧补丁')
         return 0
     if 'MODULE_INIT_IGNORE_VERMAGIC' not in src:
         print('  module.c: 没有 MODULE_INIT_IGNORE_VERMAGIC 常量，跳过（5.4 早期版本）')
@@ -148,7 +171,7 @@ def patch_module_check(root):
             return 1
     src = src[:m.end()] + MODULE_FORCE + src[m.end():]
     open(p, 'w', encoding='utf-8').write(src)
-    print('  module.c: 已强制忽略 modversions CRC 和 vermagic')
+    print('  module.c: 已确认不强制忽略 modversions/vermagic（两道校验保持生效）')
     return 0
 
 def check_existing(root):
@@ -156,7 +179,7 @@ def check_existing(root):
         ('fs/namespace.c', 'path_umount', 'path_umount() 实现'),
         ('fs/internal.h', 'path_umount', 'path_umount 声明'),
         ('kernel/module.c', 'MODULE_INIT_IGNORE_MODVERSIONS', '模块校验 flags'),
-        ('kernel/module.c', 'flags |= MODULE_INIT_IGNORE_VERMAGIC', '强制忽略版本校验'),
+        ('kernel/module.c', 'flags |= MODULE_INIT_IGNORE_VERMAGIC', '强制忽略版本校验（应为 0 处）'),
     ]
     for f, key, desc in checks:
         p = os.path.join(root, f)
