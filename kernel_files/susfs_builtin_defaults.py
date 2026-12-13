@@ -69,12 +69,21 @@ BUILTIN_INIT = '''	INIT_WORK(&susfs_extra_works, susfs_run_extra_works);
 #endif // #ifdef CONFIG_KSU_SUSFS_SPOOF_UNAME
 #ifdef CONFIG_KSU_SUSFS_SUS_PATH
 	{
+		/* 只放真正需要隐藏的四个路径。
+		 * 原 boot 实测：MT 管理器的 bash 在
+		 *   /data/user/0/bin.mt.plus/files/term/bin/bash
+		 * 也就是 /data/data/bin.mt.plus 下面，跟
+		 * /data/media/0/Android/data/bin.mt.plus 无关；
+		 * 而后者在原 boot 下是空目录，MT 根本不用它，放进来属于误加。
+		 * /proc/mounts 更不能放：它是 procfs 伪文件，SUSFS 另有
+		 * sus_mount / mount_hide 专门处理它。挂在 sus_path_loop 上会让
+		 * 内核在它上面做循环挂载，任何读 /proc/mounts 的程序拿到的内容
+		 * 都会变形，bash 启动时正是靠它建路径判断，链条会断在这里。
+		 */
 		static const char * const builtin_loop_paths[] = {
 			"/data/adb",
 			"/data/local",
-			"/data/media/0/Android/data/bin.mt.plus",
 			"/debug_ramdisk",
-			"/proc/mounts",
 			"/sys/kernel/tracing",
 		};
 		int bi;
@@ -170,15 +179,19 @@ def main():
         if need not in s:
             print('ERROR: 插入后找不到 %s' % need)
             return 1
-    for path in ('"/data/adb"', '"/data/media/0/Android/data/bin.mt.plus"',
+    for path in ('"/data/adb"', '"/data/local"', '"/debug_ramdisk"',
                  '"/sys/kernel/tracing"', '"/dev/mnt/"', '"/vendor/bin/"'):
         if path not in s:
             print('ERROR: 插入后找不到路径 %s' % path)
             return 1
+    for bad in ('"/proc/mounts"', '"/data/media/0/Android/data/bin.mt.plus"'):
+        if bad in s:
+            print('ERROR: 该移除的路径仍在 s 里: %s' % bad)
+            return 1
 
     with io.open(p, 'w', encoding='utf-8') as f:
         f.write(s)
-    print('%s: 已写入内置默认值（uname + 6 条 sus_path_loop + 4 条 sus_map）' % TARGET)
+    print('%s: 已写入内置默认值（uname + 4 条 sus_path_loop + 4 条 sus_map）' % TARGET)
     return 0
 
 
