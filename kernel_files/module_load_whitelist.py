@@ -41,36 +41,39 @@ import sys
 
 MARK = 'KSU_MODULE_WHITELIST'
 
-ALLOW = ['camera', 'leds-qti-flash']
+ALLOW = []  # 空表示全拒：先保证开机，相机模块改为开机后手动 insmod
 
 TARGET_CANDIDATES = ['kernel/module.c', 'module.c']
 
 INJECT = r'''	/* %s
-	 * 只让相机依赖链上的模块通过，其余全部 -ENOEXEC。
+	 * 全部拒绝：启动路径上一个 vendor 模块都不加载。
 	 *
 	 * 起因：撤掉 MODULE_INIT_IGNORE_VERMAGIC / _MODVERSIONS 之后（#150），
 	 * 模块真正参与 same_magic 与 CRC 比对并开始执行 init，真机卡在开机第一屏。
 	 * 而带着那两条 flag、FORCE_LOAD=n 时又是静默 -ENOEXEC，模块一个都进不来
 	 * （#147，能开机）。两头都堵着，只能把中间切开。
 	 *
-	 * 名单只留两个，理由是把 camera.ko 的未定义符号表拆开看过：
-	 *   引用 apr_  符号: 0 个
-	 *   引用 hwid  符号: 0 个
-	 *   引用 leds-qti-flash: qti_flash_led_prepare / qti_flash_led_set_param
-	 * modinfo 里的 depends=leds-qti-flash,hwid 只是记录，insmod 不查依赖链。
-	 * 也就是说 camera 真正只需要 leds-qti-flash 这两个符号。
+	 * 名单为空，等于全拒。这一步是有意退回来的：
 	 *
-	 * apr_dlkm 和 hwid 因此都不放进来：#151 把四个全放进去仍然卡第一屏，
-	 * 这两个对 camera 无用的模块就是元凶候选，尤其 apr_dlkm 注册 GLINK/SMD
-	 * 的 APR 通道，那套子系统在 5.4 上有自己的初始化时序，init 里碰到未就绪
-	 * 的硬件描述符容易走 BUG()；而 CONFIG_PANIC_TIMEOUT=-1，进了 panic()
-	 * 就不重启，正对上「卡住不动、不重启」的现象。
+	 *   #147  kernel_size=51737088  白名单空          能开机
+	 *   #151  kernel_size=51870208  camera/hwid/apr_dlkm/leds-qti-flash  卡第一屏
+	 *   #155  kernel_size=51870208  camera/leds-qti-flash                卡第一屏
 	 *
-	 * 名单外的模块照 #147 的行为拒绝，启动路径因此保持干净。
+	 * #151 与 #155 的体积完全相同（少放两个模块名的字节被页对齐吸收），
+	 * 但两次都卡在有振动、不重启的第一屏。也就是说 hwid 与 apr_dlkm 不是
+	 * 元凶，问题在两次共有的那两个里：camera 或 leds-qti-flash。
+	 *
+	 * camera.ko 的 init 要拉起 VFE/IFE/CSID/CPAS/SMMU 整套子系统，硬件时序
+	 * 很深，放在启动路径上跑就会卡死。所以先把它从启动路径摘出去，让开机
+	 * 退回 #147 那条稳定路径，再由用户开机后手动 insmod。
+	 *
+	 * 这一版与 #147 的区别：__cfi_slowpath 的 stub 在（add_cfi_slowpath_stub.py），
+	 * 所以手动 insmod camera.ko 不会卡在 Unknown symbol，而是能走进更深处，
+	 * 把真正的失败原因暴露出来。
+	 *
+	 * 名单外的模块一律拒绝。
 	 */
-	if (info->name &&
-	    strcmp(info->name, "camera") &&
-	    strcmp(info->name, "leds-qti-flash"))
+	if (info->name)
 		return -ENOEXEC;
 
 '''
