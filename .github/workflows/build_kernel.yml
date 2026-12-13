@@ -1231,6 +1231,51 @@ jobs:
           restore-keys: |
             ccache-${{ inputs.defconfig }}-
 
+      - name: Drop the + suffix from UTS_RELEASE
+        # scripts/setlocalversion 末尾有一段：工作树只要有未提交改动，就在
+        # UTS_RELEASE 后面追加一个 "+"。我们在编译前改了 susfs.c、kallsyms.c、
+        # defconfig 等等，工作树必然是脏的，所以内核版本会变成
+        #   5.4.302-qgki-odin-QiuChenly+
+        # 而 vendor 的 camera.ko 的 vermagic 是
+        #   5.4.302-qgki-odin-QiuChenly
+        # 差这一个字符，kernel/module.c 的 same_magic() 就 strcmp 失败，
+        # load_module() 返回 -ENOEXEC，用户态 insmod 显示 "Exec format error"。
+        # 后果是整批 vendor 模块全部拒载，lsmod 输出为空，相机 HAL 起不来。
+        # CONFIG_LOCALVERSION_AUTO=n 管不到这段，它不是同一个分支。
+        # 这里提交一次让 git status 干净，+ 就不会出现。
+        run: |
+          cd kernel
+          # 主手段：放一个空的 .scmversion。
+          # scripts/setlocalversion 的 scm_version() 开头就是
+          #     if test -e .scmversion; then cat .scmversion; return; fi
+          # 文件存在就直接输出内容并 return，后面这段完全走不到：
+          #     scm=$(scm_version --short)
+          #     res="$res${scm:++}"
+          # 而 scm_version --short 在非 tagged commit 下会 echo "+"，
+          # 那就是版本串末尾多出来的那个加号的真正来源。
+          # 空文件 -> scm 为空 -> 不会追加 +。
+          : > .scmversion
+          echo "=== .scmversion 已置空 ==="
+          ls -l .scmversion
+          od -An -c .scmversion
+
+          # 备用动作，但实测证明它挡不住加号：把工作树提交干净之后，
+          # scm_version --short 仍然走 git describe --exact-match 那一路，
+          # 只要没有 annotated tag 就照旧 echo "+"。
+          # 三组实测（真实目录结构，O=out 时 srctree=..）：
+          #   无 .scmversion + 脏树     -> -qgki-odin-QiuChenly+
+          #   空 .scmversion + 脏树     -> -qgki-odin-QiuChenly      <= 唯一有效
+          #   无 .scmversion + 干净树   -> -qgki-odin-QiuChenly+
+          # 所以真正起作用的只有上面那行 : > .scmversion，
+          # 下面这次提交只是顺手让日志里的 git status 干净，不影响结果。
+          git config user.name "kernel-bot" 2>/dev/null || true
+          git config user.email "kernel-bot@localhost" 2>/dev/null || true
+          git add -A 2>/dev/null || true
+          git commit -m "apply kernel patches" 2>/dev/null || true
+          echo "=== git status（应为空）==="
+          git status --porcelain 2>/dev/null || true
+          echo "=== UTS_RELEASE 不会再带 + ==="
+
       - name: Build kernel
         run: |
           set -o pipefail
