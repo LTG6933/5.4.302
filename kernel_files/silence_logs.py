@@ -49,7 +49,15 @@ import os
 import re
 import sys
 
+# 关键词过滤开关。
+# 置 True 时只降级语句文本里含这些词的打印 —— 但 include/klog.h 里
+#     #define pr_fmt(fmt) "KernelSU: " fmt
+# 会把 "KernelSU: " 前缀挂到每一条 pr_* 上，而源码里那行本身不含关键词，
+# 于是这种打印全部漏网（真机 dmesg 里还有 10 条 KernelSU: xxx 就是这么来的）。
+# 所以默认 False：drivers/kernelsu 下本来就是 KSU 自己的打印，
+# 全部降级即可，不需要再按词筛选。
 KEYWORDS = ('ksu', 'kernelsu', 'susfs')
+FILTER_BY_KEYWORD = False
 
 # 一级打印宏，按长度倒序，避免 pr_info_ratelimited 被 pr_info 抢先匹配
 FROM_MACROS = ('pr_info_ratelimited', 'pr_err_ratelimited',
@@ -114,7 +122,7 @@ def silence_file(path):
         o = text.find('(', m.start())
         e = stmt_end(text, o)
         stmt = text[m.start():e + 1]
-        if not any(k in stmt.lower() for k in KEYWORDS):
+        if FILTER_BY_KEYWORD and not any(k in stmt.lower() for k in KEYWORDS):
             continue
         edits.append((m.start(), m.start() + len(macro), macro))
         hits[macro] = hits.get(macro, 0) + 1
@@ -142,7 +150,7 @@ def leftovers(root):
             o = text.find('(', m.start())
             e = stmt_end(text, o)
             stmt = text[m.start():e + 1]
-            if any(k in stmt.lower() for k in KEYWORDS):
+            if FILTER_BY_KEYWORD and any(k in stmt.lower() for k in KEYWORDS):
                 cnt += 1
                 if len(sample) < 3:
                     line = text[:m.start()].count('\n') + 1

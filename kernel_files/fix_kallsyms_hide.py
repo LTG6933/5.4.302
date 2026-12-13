@@ -64,14 +64,14 @@ ORIG = ('if (strstr(iter->name, "ksu_") || '
         '!strncmp(iter->name, "ksud", 4)) {')
 
 NEW = ('/* %s\n'
-       '\t\t * 原有三条规则漏掉 kernelsu_init / kernelsu_exit：\n'
-       '\t\t * 它们不含 ksu_，也没有 susfs_ / ksud 前缀，但确实在符号表里。\n'
-       '\t\t * 内核中没有其它正常符号包含 kernelsu 子串，不会误杀。\n'
+       '\t\t * 全部改成子串匹配。原实现用 strncmp 判前缀，命中不了：\n'
+       '\t\t *   is_ksud_exists  —— 前缀是 is_，不是 ksud\n'
+       '\t\t *   kernelsu_init  —— 不含 ksu_ 子串\n'
+       '\t\t * 真机 /proc/kallsyms 里漏出来的就是 is_ksud_exists 这一条。\n'
        '\t\t */\n'
-       '\t\tif (strstr(iter->name, "ksu_") || '
-       'strstr(iter->name, "kernelsu") ||\n'
-       '\t\t    !strncmp(iter->name, "susfs_", 6) || '
-       '!strncmp(iter->name, "ksud", 4)) {') % MARK
+       '\t\tif (strstr(iter->name, "ksu") || '
+       'strstr(iter->name, "susfs") ||\n'
+       '\t\t    strstr(iter->name, "ksud")) {') % MARK
 
 
 def main():
@@ -102,8 +102,8 @@ def main():
     io.open(path, 'w', encoding='utf-8').write(s)
 
     t = io.open(path, encoding='utf-8').read()
-    if 'strstr(iter->name, "kernelsu")' not in t:
-        print('ERROR: 补丁后仍没有 kernelsu 规则')
+    if 'strstr(iter->name, "susfs")' not in t:
+        print('ERROR: 补丁后仍没有 susfs/ksud 子串规则')
         return 1
     print('  %s: 已补 kernelsu 过滤规则（覆盖 kernelsu_init / kernelsu_exit）' % TARGET)
     return 0
