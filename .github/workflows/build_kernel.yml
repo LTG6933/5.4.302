@@ -210,7 +210,8 @@ jobs:
           # 把 SUSFS 的运行时伪装默认值直接写进内核，开机即生效。
           # 这样就不再依赖 /data/adb/susfsctl 与
           # /data/adb/post-fs-data.d/susfs.sh 这两个本地文件。
-          # 写入内容：uname 显示 5.4.233-qgki-gef02e3e868c2、
+          # 写入内容：uname 显示 5.4.302-qgki-odin-QiuChenly（与 vendor 模块
+          # 的 vermagic 第一段一致，否则 camera.ko 会被拒载）、
           # 六条 sus_path_loop、四条 sus_map。
           if [ -f "$KF/susfs_builtin_defaults.py" ]; then
             python3 "$KF/susfs_builtin_defaults.py" . || exit 1
@@ -220,8 +221,10 @@ jobs:
             #   sus_map       -> 四条映射
             grep -q "KSU_SUSFS_BUILTIN_DEFAULTS" fs/susfs.c \
               || { echo "ERROR: susfs 内置默认值标记缺失，补丁没生效"; exit 1; }
-            grep -q 'strscpy(my_uname.release, "5.4.233-qgki-gef02e3e868c2"' fs/susfs.c \
-              || { echo "ERROR: uname 伪装默认值没写进去"; exit 1; }
+            grep -q 'strscpy(my_uname.release, "5.4.302-qgki-odin-QiuChenly"' fs/susfs.c \
+              || { echo "ERROR: uname 伪装默认值没写进去（期望 5.4.302-qgki-odin-QiuChenly）"; exit 1; }
+            grep -q 'strscpy(my_uname.version, "#1 SMP PREEMPT Mon Dec 8 17:39:32 UTC 2025"' fs/susfs.c \
+              || { echo "ERROR: uname version 没写进去"; exit 1; }
             grep -q "static_branch_enable(&susfs_is_uname_spoof_buffer_set)" fs/susfs.c \
               || { echo "ERROR: uname spoof static key 没打开，newuname hook 不会替换"; exit 1; }
             test "$(grep -c 'builtin_loop_paths\[' fs/susfs.c)" -ge 3 \
