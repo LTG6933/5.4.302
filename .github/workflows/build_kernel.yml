@@ -1381,6 +1381,30 @@ jobs:
           fi
           echo "=== struct module 布局已对齐 ==="
 
+      - name: Limit module loading to the camera dependency chain
+        # 两头都堵着的局面下唯一能走的路：
+        #   带强制 flag + FORCE_LOAD=n  → 静默 -ENOEXEC，模块一个进不来（#147，能开机）
+        #   撤掉强制 flag               → 模块真加载并跑 init，真机卡第一屏（#150）
+        # 所以把中间切开：只让 camera / hwid / apr_dlkm / leds-qti-flash
+        # 这四个照常走完整校验并可加载，名单外一律 -ENOEXEC。
+        # 启动路径与 #147 一致，同时相机依赖链被真正检验一次。
+        run: |
+          cd kernel
+          KF3="${{ github.workspace }}/kernel_files"
+          if [ -f "$KF3/module_load_whitelist.py" ]; then
+            /usr/bin/env python3 "$KF3/module_load_whitelist.py" . || exit 1
+          else
+            echo "ERROR: 缺 module_load_whitelist.py" >&2
+            exit 1
+          fi
+          echo "=== 白名单确认 ==="
+          grep -n -A4 'KSU_MODULE_WHITELIST' kernel/module.c | head -8
+          for nm in camera hwid apr_dlkm leds-qti-flash; do
+            grep -q "strcmp(info->name, \"$nm\")" kernel/module.c \
+              || { echo "ERROR: 白名单里缺 $nm" >&2; exit 1; }
+          done
+          echo "  四个模块在名单内，其余 -ENOEXEC"
+
       - name: Drop the + suffix from UTS_RELEASE
         # scripts/setlocalversion 末尾有一段：工作树只要有未提交改动，就在
         # UTS_RELEASE 后面追加一个 "+"。我们在编译前改了 susfs.c、kallsyms.c、
