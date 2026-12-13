@@ -359,11 +359,11 @@ jobs:
             # 整条跳过。后果是：FORCE_LOAD 开时任何模块都被硬塞进来、旧模块
             # 带动错位符号把内核 panic 掉；FORCE_LOAD 关时所有模块一律
             # -ENOEXEC 且零日志。两种都不对，所以这里必须确认为 0 处。
-            if grep -q 'flags |= MODULE_INIT_IGNORE_MODVERSIONS' kernel/module.c; then
+            if grep -q 'flags |= MODULE_INIT_IGNORE_MODVERSIONS' module.c; then
               echo "ERROR: module.c 里还插着 IGNORE_MODVERSIONS，CRC 校验会被跳过" >&2
               exit 1
             fi
-            if grep -q 'flags |= MODULE_INIT_IGNORE_VERMAGIC' kernel/module.c; then
+            if grep -q 'flags |= MODULE_INIT_IGNORE_VERMAGIC' module.c; then
               echo "ERROR: module.c 里还插着 IGNORE_VERMAGIC，vermagic 会被强制忽略" >&2
               exit 1
             fi
@@ -1292,20 +1292,20 @@ jobs:
             #   为空时生效，模块符号会绕过。真机漏出的正是
             #   apply_kernelsu_rules / kernelsu_init / kernelsu_exit /
             #   __initcall_*_kernelsu_init6 这五个。
-            grep -q 'KSU_KALLSYMS_HIDE_UNCOND' kernel/kallsyms.c \
+            grep -q 'KSU_KALLSYMS_HIDE_UNCOND' kallsyms.c \
               || { echo "ERROR: kallsyms 的无条件过滤补丁没落地"; exit 1; }
             # four 条子串一个都不能少。kernelsu 必须单独列：k-e-r-n-e-l-s-u
             # 里没有 ksu 这个连续子串，只写 "ksu" 抓不到 kernelsu_init /
             # apply_kernelsu_rules / __initcall_*_kernelsu_init6，那五个符号
             # 会原样漏出，是真机上实际看到的那批。
             for KW in ksu kernelsu susfs ksud; do
-              grep -q "strstr(iter->name, \"$KW\")" kernel/kallsyms.c \
+              grep -q "strstr(iter->name, \"$KW\")" kallsyms.c \
                 || { echo "ERROR: kallsyms 缺子串规则 $KW"; exit 1; }
             done
             # 无条件过滤必须在 s_show() 里 module_name 分支之前，否则模块符号照样漏。
             # 注意范围限定：kallsyms.c 别的函数里也有 module_name 出现，
             # 直接 grep 全局第一处会拿到无关行号，误判成"位置不对"。
-            S=$(grep -n '^static int s_show' kernel/kallsyms.c | head -1 | cut -d: -f1)
+            S=$(grep -n '^static int s_show' kallsyms.c | head -1 | cut -d: -f1)
             A=$(awk -v s="$S" 'NR>s && /KSU_KALLSYMS_HIDE_UNCOND/{print NR; exit}' kernel/kallsyms.c)
             B=$(awk -v s="$S" 'NR>s && /iter->module_name\[0\]/{print NR; exit}' kernel/kallsyms.c)
             [ -n "$S" ] && [ -n "$A" ] && [ -n "$B" ] && [ "$A" -lt "$B" ] \
@@ -1398,12 +1398,12 @@ jobs:
           if [ -f "$KF4/patch_cfi_no_panic.py" ]; then
             /usr/bin/env python3 "$KF4/patch_cfi_no_panic.py" . || exit 1
           else
-            echo "ERROR: 缺 patch_cfi_no_panic.py" >&2
+            echo "ERROR: 缺 patch_cfi_no_panic.py，kernel_files/ 里要有这个文件" >&2
             exit 1
           fi
           echo "=== cfi.c 确认 ==="
-          grep -n 'KSU_CFI_NO_PANIC' kernel/cfi.c | head -2
-          if ! grep -q 'KSU_CFI_NO_PANIC' kernel/cfi.c; then
+          grep -n 'KSU_CFI_NO_PANIC' cfi.c | head -2
+          if ! grep -q 'KSU_CFI_NO_PANIC' cfi.c; then
             echo "ERROR: cfi.c 防 panic 补丁没落地" >&2
             exit 1
           fi
@@ -1430,16 +1430,16 @@ jobs:
             exit 1
           fi
           echo "=== 白名单确认 ==="
-          grep -n -A4 'KSU_MODULE_WHITELIST' kernel/module.c | head -8
+          grep -n -A4 'KSU_MODULE_WHITELIST' module.c | head -8
           for nm in camera leds-qti-flash; do
-            grep -q "strcmp(info->name, \"$nm\")" kernel/module.c \
+            grep -q "strcmp(info->name, \"$nm\")" module.c \
               || { echo "ERROR: 白名单里缺 $nm" >&2; exit 1; }
           done
-          if grep -q 'strcmp(info->name, "apr_dlkm")' kernel/module.c; then
+          if grep -q 'strcmp(info->name, "apr_dlkm")' module.c; then
             echo "ERROR: apr_dlkm 还在白名单里，#151 卡屏的元凶候选必须排除" >&2
             exit 1
           fi
-          if grep -q 'strcmp(info->name, "hwid")' kernel/module.c; then
+          if grep -q 'strcmp(info->name, "hwid")' module.c; then
             echo "ERROR: hwid 还在白名单里，camera.ko 并不引用它的符号" >&2
             exit 1
           fi
@@ -1549,7 +1549,7 @@ jobs:
             echo "ERROR: CFI_PERMISSIVE 被打开，符号名会变成 __cfi_slowpath_diag，camera.ko 要的是 __cfi_slowpath" >&2
             exit 1
           fi
-          if ! grep -q 'KSU_CFI_NO_PANIC' kernel/cfi.c; then
+          if ! grep -q 'KSU_CFI_NO_PANIC' cfi.c; then
             echo "ERROR: cfi.c 里没打防 panic 补丁，CFI 一失败就卡第一屏" >&2
             exit 1
           fi
