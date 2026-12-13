@@ -1155,7 +1155,10 @@ jobs:
           # 这里统计降级结果，确认确实动过手：一处 pr_debug 都没有说明没生效。
           D=$(grep -rc "pr_debug(" drivers/kernelsu --include=*.c 2>/dev/null | awk -F: '{s+=$2} END{print s+0}')
           echo "  降级为 pr_debug 的打印: $D 处"
-          test "$D" -ge "50" || { echo "ERROR: 只降级了 $D 处，静音没生效"; exit 1; }
+          # 全量模式（FILTER_BY_KEYWORD=False）实测 646 处。门槛定 600 留余量，
+          # 低于它就说明脚本退回了按关键词过滤的老行为，那样 KernelSU: 前缀
+          # 那批打印会全部漏网 —— 真机 dmesg 里剩下的 10 条就是这么来的。
+          test "$D" -ge "600" || { echo "ERROR: 只降级了 $D 处（预期 600+），静音没生效"; exit 1; }
           # SUSFS 那 131 条也必须已经变成空宏
           if [ -f fs/susfs.c ]; then
             grep -q "define SUSFS_LOGI(fmt, ...)$" fs/susfs.c \
@@ -1167,9 +1170,15 @@ jobs:
           KF2="$GITHUB_WORKSPACE/kernel_files"
           if [ -f "$KF2/fix_kallsyms_hide.py" ]; then
             /usr/bin/env python3 "$KF2/fix_kallsyms_hide.py" . || exit 1
-            grep -q 'strstr(iter->name, "kernelsu")' kernel/kallsyms.c \
-              || { echo "ERROR: kallsyms 的 kernelsu 过滤规则没补上"; exit 1; }
-            echo "  /proc/kallsyms 符号隐藏已补齐（含 kernelsu_init / kernelsu_exit）"
+            grep -q 'strstr(iter->name, "ksu")' kernel/kallsyms.c \
+              && grep -q 'strstr(iter->name, "susfs")' kernel/kallsyms.c \
+              && grep -q 'strstr(iter->name, "ksud")' kernel/kallsyms.c \
+              || { echo "ERROR: kallsyms 的子串过滤规则没补上"; exit 1; }
+            # 真机 /proc/kallsyms 里漏出来的就是 is_ksud_exists：前缀是 is_，
+            # 老写法 strncmp(name,"ksud",4) 判前缀命中不了，必须用 strstr。
+            grep -q 'strncmp(iter->name, "ksud"' kernel/kallsyms.c \
+              && { echo "ERROR: kallsyms 仍是前缀匹配，is_ksud_exists 会漏"; exit 1; }
+            echo "  /proc/kallsyms 符号隐藏已补齐（子串匹配 ksu/susfs/ksud，含 is_ksud_exists）"
           else
             echo "WARN: 缺 fix_kallsyms_hide.py，kernelsu_init 仍会出现在 /proc/kallsyms"
           fi
@@ -1414,8 +1423,17 @@ jobs:
             gunzip -c "$K" > /tmp/Image
             K=/tmp/Image
           fi
-          echo "=== 重打包（更新 kernel_size，搬移 ramdisk）==="
-          python3 pack_boot.py /tmp/boot_base.img "$K" "artifacts/boot-${{ inputs.defconfig }}-${{ github.run_number }}.img"
+          echo "=== 重打包（更新 kernel_size，搬移 ramdisk，注入 cmdline）==="
+          OUT="artifacts/boot-${{ inputs.defconfig }}-${{ github.run_number }}.img"
+          python3 pack_boot.py /tmp/boot_base.img "$K" "$OUT"
+          # cmdline 里必须有 force_feature=selinux_hide:0。
+          # 少了它，管理器里「隐藏 SELinux 修改」一打开，MT 终端子进程切域时
+          # 被 selinux_setprocattr 那个 hook 伪造结果，真机表现就是
+          #   CANNOT LINK EXECUTABLE "bash": library "libandroid-support.so" not found
+          # 而关掉那个开关就恢复 —— 说明跟库和 SELinux 规则都没关系。
+          head -c 4096 "$OUT" | grep -q "force_feature=selinux_hide:0" \
+            || { echo "ERROR: cmdline 里没有 force_feature=selinux_hide:0"; exit 1; }
+          echo "  cmdline 校验通过：force_feature=selinux_hide:0"
           echo "=== 产物 ==="
           ls -lh artifacts/*.img
 
