@@ -966,10 +966,11 @@ jobs:
             # 但 enforcing 下 handle_cfi_failure() 原本是 panic()，#149 开了
             # CFI_CLANG=y 就卡在第一屏，正是撞在这儿。解法由
             # patch_cfi_no_panic.py 完成：名字不动，把 panic 换成 WARN。
-            sed -i '/^# CONFIG_CFI_CLANG is not set/d' "$DFC"
             sed -i '/^CONFIG_CFI_CLANG=y/d' "$DFC"
-            printf '\nCONFIG_CFI_CLANG=y\n# CONFIG_CFI_PERMISSIVE is not set\n' >> "$DFC"
-            echo "  CONFIG_CFI_CLANG=y 且 CFI_PERMISSIVE 关闭（__cfi_slowpath 符号名对齐 vendor 模块）"
+            sed -i '/^# CONFIG_CFI_CLANG is not set/d' "$DFC"
+            echo '# CONFIG_CFI_CLANG is not set' >> "$DFC"
+            echo '# CONFIG_CFI_PERMISSIVE is not set' >> "$DFC"
+            echo "  CONFIG_CFI_CLANG 关闭（clang 22 的 CFI 运行时与 clang 18 模块类型哈希不一致）"
             sed -i '/CONFIG_KSU_SUSFS/d' "$DFC"
             # UTS_RELEASE 必须与 vendor 模块的 vermagic 第一段逐字一致，否则
             # camera.ko 会被 load_module 拒载，相机 HAL 起不来，App 报
@@ -1409,6 +1410,29 @@ jobs:
           fi
           echo "  handle_cfi_failure() 只 WARN，符号名仍是 __cfi_slowpath"
 
+      - name: Provide __cfi_slowpath for vendor modules without CFI runtime
+        # camera.ko 的未定义符号里有 __cfi_slowpath，而 CFI 全关时 cfi.o 不编译，
+        # 这个符号没人提供，模块会被 Unknown symbol 拒在 simplify_symbols。
+        # 真开 CFI 也不行：clang 22 内核与 clang 18 模块的类型哈希不一致，
+        # 跨模块检查必然失败，失败后继续调用非法目标 —— #149 是 panic 卡屏，
+        # #154 把 panic 换成 WARN 之后仍然是反复重启。
+        # 这里补一个空的 __cfi_slowpath：模块的 __cfi_check 查不到目标时跳过来，
+        # 空实现直接返回，检查被当作通过，调用点继续执行。
+        run: |
+          cd kernel
+          KF5="${{ github.workspace }}/kernel_files"
+          if [ -f "$KF5/add_cfi_slowpath_stub.py" ]; then
+            /usr/bin/env python3 "$KF5/add_cfi_slowpath_stub.py" . || exit 1
+          else
+            echo "ERROR: 缺 add_cfi_slowpath_stub.py，kernel_files/ 里要有这个文件" >&2
+            exit 1
+          fi
+          echo "=== __cfi_slowpath stub 确认 ==="
+          grep -n -A1 '__cfi_slowpath(uint64_t id, void \*ptr)' kernel/module.c | head -4
+          grep -q 'EXPORT_SYMBOL_GPL(__cfi_slowpath)' kernel/module.c \
+            || { echo "ERROR: stub 没导出，模块仍解析不到" >&2; exit 1; }
+          echo "  __cfi_slowpath 已导出，跨模块 CFI 检查放行"
+
       - name: Limit module loading to the camera dependency chain
         # 两头都堵着的局面下唯一能走的路：
         #   带强制 flag + FORCE_LOAD=n  → 静默 -ENOEXEC，模块一个进不来（#147，能开机）
@@ -1542,22 +1566,21 @@ jobs:
             grep -q "^$kv$" out/.config \
               || { echo "ERROR: $kv 没进 out/.config，struct module 布局会与原内核不一致" >&2; exit 1; }
           done
-          # CFI 必须开，permissive 必须关（否则 __cfi_slowpath 改名，camera.ko 解析不到）
-          grep -q "^CONFIG_CFI_CLANG=y" out/.config \
-            || { echo "ERROR: CONFIG_CFI_CLANG 没开，__cfi_slowpath 不存在，camera.ko 会被 Unknown symbol 拒掉" >&2; exit 1; }
-          if grep -q "^CONFIG_CFI_PERMISSIVE=y" out/.config; then
-            echo "ERROR: CFI_PERMISSIVE 被打开，符号名会变成 __cfi_slowpath_diag，camera.ko 要的是 __cfi_slowpath" >&2
+          # CFI 必须关（clang 22 运行时与 clang 18 模块类型哈希不一致，开了必卡第一屏），
+          # 但 __cfi_slowpath 符号必须由 stub 提供，否则模块被 Unknown symbol 拒掉。
+          if grep -q "^CONFIG_CFI_CLANG=y" out/.config; then
+            echo "ERROR: CONFIG_CFI_CLANG 被打开，clang 22 的 CFI 会让真机反复重启" >&2
             exit 1
           fi
-          if ! grep -q 'KSU_CFI_NO_PANIC' kernel/cfi.c; then
-            echo "ERROR: cfi.c 里没打防 panic 补丁，CFI 一失败就卡第一屏" >&2
+          if ! grep -q 'KSU_CFI_SLOWPATH_STUB' kernel/module.c; then
+            echo "ERROR: module.c 里没有 __cfi_slowpath stub，camera.ko 会被 Unknown symbol 拒掉" >&2
             exit 1
           fi
           if ! grep -q 'KSU_MODULE_LAYOUT_CFI_FIELD' include/linux/module.h; then
             echo "ERROR: module.h 里没有 cfi_check 的等价字段" >&2
             exit 1
           fi
-          echo "  struct module 与 CFI 符号名已对齐（CFI_CLANG=y / PERMISSIVE 关 / cfi_check 在 / 无 panic）"
+          echo "  CFI 已隔离（运行时关闭 + __cfi_slowpath stub 在 + cfi_check 字段在）"
           echo "  FORCE_LOAD 已确认关闭（避免强制载入不匹配模块导致 panic）"
           if ! grep -q '^CONFIG_LOCALVERSION="-qgki-odin-QiuChenly"$' out/.config; then
             echo "ERROR: CONFIG_LOCALVERSION 没进 out/.config，UTS_RELEASE 会对不上" >&2
