@@ -43,7 +43,7 @@ MARK = 'KSU_MODULE_WHITELIST'
 
 ALLOW = ['camera', 'leds-qti-flash']
 
-TARGET = 'kernel/module.c'
+TARGET_CANDIDATES = ['kernel/module.c', 'module.c']
 
 INJECT = r'''	/* %s
 	 * 只让相机依赖链上的模块通过，其余全部 -ENOEXEC。
@@ -81,15 +81,21 @@ def main():
         print('用法: python3 module_load_whitelist.py <kernel_root>')
         return 2
     root = sys.argv[1]
-    p = os.path.join(root, TARGET)
-    if not os.path.isfile(p):
-        print('ERROR: 找不到 %s' % TARGET)
+    p = None
+    for cand in TARGET_CANDIDATES:
+        q = os.path.join(root, cand)
+        if os.path.isfile(q):
+            p = q
+            break
+    if p is None:
+        print('ERROR: 找不到 module.c（试过 %s）' % ', '.join(TARGET_CANDIDATES))
         return 2
+    print('  定位: %s' % p)
 
     s = io.open(p, encoding='utf-8', errors='replace').read()
 
     if MARK in s:
-        print('%s: 白名单已存在，跳过' % TARGET)
+        print('%s: 白名单已存在，跳过' % p)
         return 0
 
     # 定位 check_modinfo 的函数体开头
@@ -100,12 +106,12 @@ def main():
         # 参数可能写成一行
         m = re.search(r'static int check_modinfo\([^)]*\)\s*\n\{\n', s)
     if not m:
-        print('ERROR: kernel/module.c 里找不到 check_modinfo() 的定义')
+        print('ERROR: %s 里找不到 check_modinfo() 的定义' % p)
         return 1
 
     s = s[:m.end()] + (INJECT % MARK) + s[m.end():]
     io.open(p, 'w', encoding='utf-8').write(s)
-    print('%s: 已注入模块白名单（%s）' % (TARGET, MARK))
+    print('%s: 已注入模块白名单（%s）' % (p, MARK))
     print('  放行: %s' % ' '.join(ALLOW))
     print('  其余模块返回 -ENOEXEC，启动路径与 #147 一致')
     return 0
