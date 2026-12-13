@@ -1292,7 +1292,13 @@ jobs:
           fi
           echo "=== 落点确认 ==="
           grep -n 'MODULE_ARCH_VERMAGIC' arch/arm64/include/asm/module.h include/linux/vermagic.h 2>/dev/null | head -8
-          if ! grep -rq 'MODULE_ARCH_VERMAGIC "aarch64"' arch/arm64/include/asm/module.h include/linux/vermagic.h 2>/dev/null; then
+          # 真实内核树里这行是
+          #   #define MODULE_ARCH_VERMAGIC	"aarch64"
+          # 中间是 TAB 不是空格，所以匹配必须用 [[:space:]]+ 而不是写死的空格。
+          # 第一次跑这一版时脚本本身是对的（识别出「已是 aarch64，跳过」），
+          # 是这条校验按空格去比对 TAB，自己把自己判死。
+          if ! grep -rqE 'MODULE_ARCH_VERMAGIC[[:space:]]+"aarch64"' \
+               arch/arm64/include/asm/module.h include/linux/vermagic.h 2>/dev/null; then
             echo "ERROR: MODULE_ARCH_VERMAGIC 没落到 aarch64" >&2
             exit 1
           fi
