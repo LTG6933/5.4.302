@@ -41,7 +41,7 @@ import sys
 
 MARK = 'KSU_MODULE_WHITELIST'
 
-ALLOW = ['camera', 'hwid', 'apr_dlkm', 'leds-qti-flash']
+ALLOW = ['camera', 'leds-qti-flash']
 
 TARGET = 'kernel/module.c'
 
@@ -53,14 +53,23 @@ INJECT = r'''	/* %s
 	 * 而带着那两条 flag、FORCE_LOAD=n 时又是静默 -ENOEXEC，模块一个都进不来
 	 * （#147，能开机）。两头都堵着，只能把中间切开。
 	 *
-	 * 放行名单就是 camera.ko 的 depends=leds-qti-flash,hwid 加上 apr_dlkm：
-	 *   camera  hwid  apr_dlkm  leds-qti-flash
+	 * 名单只留两个，理由是把 camera.ko 的未定义符号表拆开看过：
+	 *   引用 apr_  符号: 0 个
+	 *   引用 hwid  符号: 0 个
+	 *   引用 leds-qti-flash: qti_flash_led_prepare / qti_flash_led_set_param
+	 * modinfo 里的 depends=leds-qti-flash,hwid 只是记录，insmod 不查依赖链。
+	 * 也就是说 camera 真正只需要 leds-qti-flash 这两个符号。
+	 *
+	 * apr_dlkm 和 hwid 因此都不放进来：#151 把四个全放进去仍然卡第一屏，
+	 * 这两个对 camera 无用的模块就是元凶候选，尤其 apr_dlkm 注册 GLINK/SMD
+	 * 的 APR 通道，那套子系统在 5.4 上有自己的初始化时序，init 里碰到未就绪
+	 * 的硬件描述符容易走 BUG()；而 CONFIG_PANIC_TIMEOUT=-1，进了 panic()
+	 * 就不重启，正对上「卡住不动、不重启」的现象。
+	 *
 	 * 名单外的模块照 #147 的行为拒绝，启动路径因此保持干净。
 	 */
 	if (info->name &&
 	    strcmp(info->name, "camera") &&
-	    strcmp(info->name, "hwid") &&
-	    strcmp(info->name, "apr_dlkm") &&
 	    strcmp(info->name, "leds-qti-flash"))
 		return -ENOEXEC;
 
