@@ -948,22 +948,28 @@ jobs:
             # 0x1b5583b8 不同，check_modstruct_version() 在 simplify_symbols
             # 之前直接 -ENOEXEC —— insmod 报 Exec format error 且 dmesg 全空。
             #
-            # 但这一项本身在这棵树上不能开：#149 打开 CONFIG_CFI_CLANG=y，
-            # 编译通过、Image 增大 5.7 MB，真机刷入却反复重启停在第一屏。
-            # clang 22 编 5.4 这套老式 -fsanitize=cfi，运行时不兼容；
-            # 原内核是 clang 18.1.3，那条路只在 18 上成立。
+            # 这一项必须开，而且必须是 enforcing（CFI_PERMISSIVE 关），
+            # 原因不是 struct module 布局，是 vendor camera.ko 的符号依赖：
             #
-            # 所以这里保持 CFI 关闭，改由 fix_module_layout_cfi.py 把
-            # struct module 的 #else 分支补成等价的匿名函数指针：
-            #     void (*cfi_check)(uint64_t id, void *ptr, void *diag);
-            # genksyms 会把 cfi_check_fn 展开成同一个 token 序列，
-            # 于是无论 CFI 是 y 还是 n，module_layout 的 CRC 都是同一个，
-            # 而 CFI 检查代码在关闭时不参与编译与运行。
-            sed -i '/^CONFIG_CFI_CLANG=y/d' "$DFC"
+            #   camera.ko 的未定义符号里有 __cfi_slowpath
+            #
+            # 而 kernel/Makefile:108 是 obj-$(CONFIG_CFI_CLANG) += cfi.o，
+            # CFI 关掉时 cfi.o 根本不编译，__cfi_slowpath 不存在，camera.ko
+            # 在 simplify_symbols 阶段就以 Unknown symbol 被拒 —— 相机永远
+            # 起不来（#147 / #151 就是这个状态）。
+            #
+            # 而 cfi.c 里符号名由 CONFIG_CFI_PERMISSIVE 决定：
+            #   permissive → __cfi_slowpath_diag
+            #   enforcing  → __cfi_slowpath      ← camera.ko 要的是这个
+            # 所以 CFI_PERMISSIVE 必须关。
+            #
+            # 但 enforcing 下 handle_cfi_failure() 原本是 panic()，#149 开了
+            # CFI_CLANG=y 就卡在第一屏，正是撞在这儿。解法由
+            # patch_cfi_no_panic.py 完成：名字不动，把 panic 换成 WARN。
             sed -i '/^# CONFIG_CFI_CLANG is not set/d' "$DFC"
-            echo '# CONFIG_CFI_CLANG is not set' >> "$DFC"
-            echo '# CONFIG_CFI_PERMISSIVE is not set' >> "$DFC"
-            echo "  CONFIG_CFI_CLANG 保持关闭（clang 22 开它会在真机反复重启）"
+            sed -i '/^CONFIG_CFI_CLANG=y/d' "$DFC"
+            printf '\nCONFIG_CFI_CLANG=y\n# CONFIG_CFI_PERMISSIVE is not set\n' >> "$DFC"
+            echo "  CONFIG_CFI_CLANG=y 且 CFI_PERMISSIVE 关闭（__cfi_slowpath 符号名对齐 vendor 模块）"
             sed -i '/CONFIG_KSU_SUSFS/d' "$DFC"
             # UTS_RELEASE 必须与 vendor 模块的 vermagic 第一段逐字一致，否则
             # camera.ko 会被 load_module 拒载，相机 HAL 起不来，App 报
@@ -1381,13 +1387,39 @@ jobs:
           fi
           echo "=== struct module 布局已对齐 ==="
 
+      - name: Keep CFI symbol name but drop the panic
+        # camera.ko 的未定义符号是 __cfi_slowpath，这个名字只在 enforcing
+        # （CONFIG_CFI_PERMISSIVE 关）时存在，所以不能切 permissive。
+        # 但 enforcing 下 handle_cfi_failure() 原本是 panic()，#149 卡第一屏
+        # 就是撞在这里。这个步骤只把函数体换成 WARN，符号名保持不动。
+        run: |
+          cd kernel
+          KF4="${{ github.workspace }}/kernel_files"
+          if [ -f "$KF4/patch_cfi_no_panic.py" ]; then
+            /usr/bin/env python3 "$KF4/patch_cfi_no_panic.py" . || exit 1
+          else
+            echo "ERROR: 缺 patch_cfi_no_panic.py" >&2
+            exit 1
+          fi
+          echo "=== cfi.c 确认 ==="
+          grep -n 'KSU_CFI_NO_PANIC' kernel/cfi.c | head -2
+          if ! grep -q 'KSU_CFI_NO_PANIC' kernel/cfi.c; then
+            echo "ERROR: cfi.c 防 panic 补丁没落地" >&2
+            exit 1
+          fi
+          echo "  handle_cfi_failure() 只 WARN，符号名仍是 __cfi_slowpath"
+
       - name: Limit module loading to the camera dependency chain
         # 两头都堵着的局面下唯一能走的路：
         #   带强制 flag + FORCE_LOAD=n  → 静默 -ENOEXEC，模块一个进不来（#147，能开机）
         #   撤掉强制 flag               → 模块真加载并跑 init，真机卡第一屏（#150）
-        # 所以把中间切开：只让 camera / hwid / apr_dlkm / leds-qti-flash
-        # 这四个照常走完整校验并可加载，名单外一律 -ENOEXEC。
-        # 启动路径与 #147 一致，同时相机依赖链被真正检验一次。
+        # 所以把中间切开：只让 camera 和 leds-qti-flash 走完整校验并可加载，
+        # 名单外一律 -ENOEXEC。
+        # 只留这两个的依据：拆开 camera.ko 的未定义符号表，它引用 apr_ 的符号
+        # 0 个、引用 hwid 的符号 0 个，真正需要的只有 leds-qti-flash 的
+        # qti_flash_led_prepare 和 qti_flash_led_set_param。modinfo 里那句
+        # depends=leds-qti-flash,hwid 只是记录，insmod 不查依赖链。
+        # #151 把四个全放进去仍然卡第一屏，apr_dlkm 和 hwid 就是元凶候选。
         run: |
           cd kernel
           KF3="${{ github.workspace }}/kernel_files"
@@ -1399,11 +1431,19 @@ jobs:
           fi
           echo "=== 白名单确认 ==="
           grep -n -A4 'KSU_MODULE_WHITELIST' kernel/module.c | head -8
-          for nm in camera hwid apr_dlkm leds-qti-flash; do
+          for nm in camera leds-qti-flash; do
             grep -q "strcmp(info->name, \"$nm\")" kernel/module.c \
               || { echo "ERROR: 白名单里缺 $nm" >&2; exit 1; }
           done
-          echo "  四个模块在名单内，其余 -ENOEXEC"
+          if grep -q 'strcmp(info->name, "apr_dlkm")' kernel/module.c; then
+            echo "ERROR: apr_dlkm 还在白名单里，#151 卡屏的元凶候选必须排除" >&2
+            exit 1
+          fi
+          if grep -q 'strcmp(info->name, "hwid")' kernel/module.c; then
+            echo "ERROR: hwid 还在白名单里，camera.ko 并不引用它的符号" >&2
+            exit 1
+          fi
+          echo "  只放行 camera 与 leds-qti-flash，其余 -ENOEXEC"
 
       - name: Drop the + suffix from UTS_RELEASE
         # scripts/setlocalversion 末尾有一段：工作树只要有未提交改动，就在
@@ -1502,16 +1542,22 @@ jobs:
             grep -q "^$kv$" out/.config \
               || { echo "ERROR: $kv 没进 out/.config，struct module 布局会与原内核不一致" >&2; exit 1; }
           done
-          # CFI 必须关闭（clang 22 开它真机反复重启），字段由源码补丁保证存在
-          if grep -q "^CONFIG_CFI_CLANG=y" out/.config; then
-            echo "ERROR: CONFIG_CFI_CLANG 被打开了，clang 22 编出来会反复重启" >&2
+          # CFI 必须开，permissive 必须关（否则 __cfi_slowpath 改名，camera.ko 解析不到）
+          grep -q "^CONFIG_CFI_CLANG=y" out/.config \
+            || { echo "ERROR: CONFIG_CFI_CLANG 没开，__cfi_slowpath 不存在，camera.ko 会被 Unknown symbol 拒掉" >&2; exit 1; }
+          if grep -q "^CONFIG_CFI_PERMISSIVE=y" out/.config; then
+            echo "ERROR: CFI_PERMISSIVE 被打开，符号名会变成 __cfi_slowpath_diag，camera.ko 要的是 __cfi_slowpath" >&2
+            exit 1
+          fi
+          if ! grep -q 'KSU_CFI_NO_PANIC' kernel/cfi.c; then
+            echo "ERROR: cfi.c 里没打防 panic 补丁，CFI 一失败就卡第一屏" >&2
             exit 1
           fi
           if ! grep -q 'KSU_MODULE_LAYOUT_CFI_FIELD' include/linux/module.h; then
-            echo "ERROR: module.h 里没有 cfi_check 的等价字段，module_layout CRC 会对不上" >&2
+            echo "ERROR: module.h 里没有 cfi_check 的等价字段" >&2
             exit 1
           fi
-          echo "  struct module 布局项已对齐（cfi_check 字段由补丁保证、CFI 保持关闭、LTO/KALLSYMS/TRACE 就绪）"
+          echo "  struct module 与 CFI 符号名已对齐（CFI_CLANG=y / PERMISSIVE 关 / cfi_check 在 / 无 panic）"
           echo "  FORCE_LOAD 已确认关闭（避免强制载入不匹配模块导致 panic）"
           if ! grep -q '^CONFIG_LOCALVERSION="-qgki-odin-QiuChenly"$' out/.config; then
             echo "ERROR: CONFIG_LOCALVERSION 没进 out/.config，UTS_RELEASE 会对不上" >&2
