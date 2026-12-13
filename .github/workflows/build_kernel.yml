@@ -1437,13 +1437,16 @@ jobs:
         # 两头都堵着的局面下唯一能走的路：
         #   带强制 flag + FORCE_LOAD=n  → 静默 -ENOEXEC，模块一个进不来（#147，能开机）
         #   撤掉强制 flag               → 模块真加载并跑 init，真机卡第一屏（#150）
-        # 所以把中间切开：只让 camera 和 leds-qti-flash 走完整校验并可加载，
-        # 名单外一律 -ENOEXEC。
-        # 只留这两个的依据：拆开 camera.ko 的未定义符号表，它引用 apr_ 的符号
-        # 0 个、引用 hwid 的符号 0 个，真正需要的只有 leds-qti-flash 的
-        # qti_flash_led_prepare 和 qti_flash_led_set_param。modinfo 里那句
-        # depends=leds-qti-flash,hwid 只是记录，insmod 不查依赖链。
-        # #151 把四个全放进去仍然卡第一屏，apr_dlkm 和 hwid 就是元凶候选。
+        # 本轮退回「全拒」：启动路径上一个 vendor 模块都不加载。
+        #   #147  51737088  白名单空                        能开机
+        #   #151  51870208  camera/hwid/apr_dlkm/leds-qti-flash  卡第一屏
+        #   #155  51870208  camera/leds-qti-flash                卡第一屏
+        # #151 与 #155 体积相同、名单不同，却都卡在有振动不重启的第一屏，
+        # 说明 hwid/apr_dlkm 不是元凶，问题在两次共有的 camera 或 leds-qti-flash。
+        # camera.ko 的 init 要拉起 VFE/IFE/CSID/CPAS/SMMU 整套子系统，硬件时序
+        # 很深，放在启动路径上跑就会卡死。先摘出去，开机后手动 insmod 逐个验。
+        # 本版与 #147 的区别是 __cfi_slowpath 的 stub 在，手动 insmod camera.ko
+        # 不会再卡在 Unknown symbol，而是能走进更深处暴露真实失败原因。
         run: |
           cd kernel
           KF3="${{ github.workspace }}/kernel_files"
@@ -1455,19 +1458,23 @@ jobs:
           fi
           echo "=== 白名单确认 ==="
           grep -n -A4 'KSU_MODULE_WHITELIST' kernel/module.c | head -8
-          for nm in camera leds-qti-flash; do
-            grep -q "strcmp(info->name, \"$nm\")" kernel/module.c \
-              || { echo "ERROR: 白名单里缺 $nm" >&2; exit 1; }
-          done
-          if grep -q 'strcmp(info->name, "apr_dlkm")' kernel/module.c; then
-            echo "ERROR: apr_dlkm 还在白名单里，#151 卡屏的元凶候选必须排除" >&2
+          # 本轮是「全拒」形态：启动路径上一个模块都不加载，退回 #147 的稳定路径。
+          # 依据：#151 与 #155 体积相同、白名单不同，但都卡在有振动不重启的第一屏，
+          # 说明 hwid/apr_dlkm 不是元凶，问题在两次共有的 camera 或 leds-qti-flash。
+          # 先把它们从启动路径摘出去，开机后再手动 insmod 逐个验。
+          grep -q 'KSU_MODULE_WHITELIST' kernel/module.c \
+            || { echo "ERROR: 白名单补丁没落地" >&2; exit 1; }
+          if grep -q 'strcmp(info->name, "camera")' kernel/module.c; then
+            echo "ERROR: camera 还在放行名单里，它的 init 会卡死启动路径" >&2
             exit 1
           fi
-          if grep -q 'strcmp(info->name, "hwid")' kernel/module.c; then
-            echo "ERROR: hwid 还在白名单里，camera.ko 并不引用它的符号" >&2
+          if grep -q 'strcmp(info->name, "leds-qti-flash")' kernel/module.c; then
+            echo "ERROR: leds-qti-flash 还在放行名单里" >&2
             exit 1
           fi
-          echo "  只放行 camera 与 leds-qti-flash，其余 -ENOEXEC"
+          grep -q '^	if (info->name)$' kernel/module.c \
+            || { echo "ERROR: 白名单不是全拒形态（缺 if (info->name)）" >&2; exit 1; }
+          echo "  全拒形态：启动路径不加载任何 vendor 模块，开机后手动 insmod"
 
       - name: Drop the + suffix from UTS_RELEASE
         # scripts/setlocalversion 末尾有一段：工作树只要有未提交改动，就在
