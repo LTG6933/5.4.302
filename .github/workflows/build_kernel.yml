@@ -913,6 +913,15 @@ jobs:
             # UTS_RELEASE 退回裸 5.4.302，同样对不上。
             # 用户态看到的 uname 走 SUSFS 伪装，与这里无关，互不干扰。
             OPTS="CONFIG_LOCALVERSION=\"-qgki-odin-QiuChenly\""
+            # check_modinfo() 里 get_modinfo(info,"vermagic") 取不到值时走
+            #     try_to_force_load(mod, "bad vermagic")
+            # 而 try_to_force_load 在 CONFIG_MODULE_FORCE_LOAD 未开时直接
+            #     return -ENOEXEC;
+            # 一行日志都不打。这正是自编内核 insmod 任何 .ko 都报
+            # Exec format error、dmesg 却全空的成因。打开这一项之后该分支
+            # 返回 0，模块继续加载并打出 force loading module 便于追踪。
+            # 同时让 insmod -f / rmmod -f 在调试时可用。
+            OPTS="$OPTS CONFIG_MODULE_FORCE_LOAD=y"
             if [ "${{ inputs.apply_ksu }}" = "true" ]; then
               # CONFIG 项与"是否覆盖文件"解耦：树内已集成 SUSFS 时，文件不覆盖但开关照开
               # KSU 基础项（任何情况都要）
@@ -977,6 +986,9 @@ jobs:
             # CONFIG_LOCALVERSION="-11509ce9"，不清掉就跟新值并存，
             # make olddefconfig 取哪一条不确定，UTS_RELEASE 可能仍是旧串。
             sed -i '/^CONFIG_LOCALVERSION=/d' "$DFC"
+            # 同上，先删旧值再追加，避免与 defconfig 原有条目并存导致取值不确定
+            sed -i '/^CONFIG_MODULE_FORCE_LOAD/d' "$DFC"
+            sed -i '/^# CONFIG_MODULE_FORCE_LOAD is not set/d' "$DFC"
             for opt in $OPTS; do echo "$opt" >> "$DFC"; done
             # profile 里明确不开的项，必须写 "# ... is not set"，否则 Kconfig 的
             # default y 会把它们重新打开，等于分层没生效。
@@ -1230,6 +1242,37 @@ jobs:
           key: ccache-${{ inputs.defconfig }}-${{ github.run_id }}
           restore-keys: |
             ccache-${{ inputs.defconfig }}-
+
+      - name: Fix MODULE_ARCH_VERMAGIC for vendor vermagic match
+        # vendor 的 camera.ko 的 .modinfo 写着
+        #   vermagic=5.4.302-qgki-odin-QiuChenly SMP preempt mod_unload modversions aarch64
+        # 而 kernel/module.c 的 same_magic() 在模块带 modversions 时
+        # has_crcs 为真，用 strcspn(amagic," ") 跳掉 UTS_RELEASE 那一段，
+        # 只比后面这截。它由 include/linux/vermagic.h 的 VERMAGIC_STRING 拼出：
+        #   SMP / preempt / mod_unload / modversions 这四段对应的 config
+        #   在 odin_other_defconfig 里都是 y，唯独最后那段 aarch64 来自
+        #   MODULE_ARCH_VERMAGIC，本树里只有 vermagic.h 顶部的兜底
+        #   #define MODULE_ARCH_VERMAGIC ""
+        # 于内核串比模块短一截，strcmp 失败，load_module 返回 -ENOEXEC，
+        # 用户态显示 Exec format error，整批 vendor 模块拒载，lsmod 全空。
+        # 原移植内核下 lsmod 有一百多个模块、camera 占 10326016 B 被 27
+        # 个模块依赖，两边差的就是这一截。
+        run: |
+          cd kernel
+          KF2="${{ github.workspace }}/kernel_files"
+          if [ -f "$KF2/fix_module_arch_vermagic.py" ]; then
+            /usr/bin/env python3 "$KF2/fix_module_arch_vermagic.py" . || exit 1
+          else
+            echo "ERROR: 缺 fix_module_arch_vermagic.py" >&2
+            exit 1
+          fi
+          echo "=== 落点确认 ==="
+          grep -n 'MODULE_ARCH_VERMAGIC' arch/arm64/include/asm/module.h include/linux/vermagic.h 2>/dev/null | head -8
+          if ! grep -rq 'MODULE_ARCH_VERMAGIC "aarch64"' arch/arm64/include/asm/module.h include/linux/vermagic.h 2>/dev/null; then
+            echo "ERROR: MODULE_ARCH_VERMAGIC 没落到 aarch64" >&2
+            exit 1
+          fi
+          echo "=== MODULE_ARCH_VERMAGIC 已就位 ==="
 
       - name: Drop the + suffix from UTS_RELEASE
         # scripts/setlocalversion 末尾有一段：工作树只要有未提交改动，就在
