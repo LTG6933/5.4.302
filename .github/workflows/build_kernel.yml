@@ -354,6 +354,20 @@ jobs:
           echo "=== 1e) 补齐 5.10 特性 / 修正树内遗留 ==="
           if [ -f "$KF/apply_510_backports.py" ]; then
             python3 "$KF/apply_510_backports.py" . || exit 1
+            # 这两个 flag 一旦被强插，check_modinfo() 里的 modmagic 会被置 NULL、
+            # 直接跳进 try_to_force_load()，而 check_version() 的 CRC 比对也被
+            # 整条跳过。后果是：FORCE_LOAD 开时任何模块都被硬塞进来、旧模块
+            # 带动错位符号把内核 panic 掉；FORCE_LOAD 关时所有模块一律
+            # -ENOEXEC 且零日志。两种都不对，所以这里必须确认为 0 处。
+            if grep -q 'flags |= MODULE_INIT_IGNORE_MODVERSIONS' kernel/module.c; then
+              echo "ERROR: module.c 里还插着 IGNORE_MODVERSIONS，CRC 校验会被跳过" >&2
+              exit 1
+            fi
+            if grep -q 'flags |= MODULE_INIT_IGNORE_VERMAGIC' kernel/module.c; then
+              echo "ERROR: module.c 里还插着 IGNORE_VERMAGIC，vermagic 会被强制忽略" >&2
+              exit 1
+            fi
+            echo "  module.c: 两道校验保持生效（vermagic 真比较、CRC 真比对）"
           else
             echo "  WARN: apply_510_backports.py 不在 kernel_files/，跳过"
           fi
@@ -914,10 +928,33 @@ jobs:
               echo "  defconfig 已含 CONFIG_LTO_CLANG=y（保留原样）"
               grep -E "^CONFIG_LTO|^CONFIG_CFI" "$DFC" | head -6
             else
+              # 三种形态都要清：=y 的旧值、not set 的旧标记、LTO_NONE。
+              # 只删 LTO_NONE 会让「# CONFIG_LTO_CLANG is not set」和后面追加的
+              # 「CONFIG_LTO_CLANG=y」并存，靠 kconfig 取末行来兜底 —— 太脆。
               sed -i '/^CONFIG_LTO_NONE/d; /^# CONFIG_LTO_NONE/d' "$DFC" 2>/dev/null || true
-              printf '\nCONFIG_LTO=y\nCONFIG_LTO_CLANG=y\n' >> "$DFC"
+              sed -i '/^CONFIG_LTO=y/d; /^# CONFIG_LTO /d' "$DFC" 2>/dev/null || true
+              sed -i '/^CONFIG_LTO_CLANG/d; /^# CONFIG_LTO_CLANG is not set/d' "$DFC" 2>/dev/null || true
+              sed -i '/^CONFIG_THINLTO/d; /^# CONFIG_THINLTO is not set/d' "$DFC" 2>/dev/null || true
+              printf '\nCONFIG_LTO=y\nCONFIG_LTO_CLANG=y\nCONFIG_THINLTO=y\n' >> "$DFC"
               echo "  已注入 LTO（clang 22 full LTO）"
             fi
+            # CONFIG_CFI_CLANG 必须与原内核一致地打开。它决定 struct module
+            # 里有没有这一个字段：
+            #     #ifdef CONFIG_CFI_CLANG
+            #         cfi_check_fn cfi_check;
+            #     #endif
+            # 原内核（真机 config 实测）是 CONFIG_CFI_CLANG=y + CONFIG_LTO_CLANG=y
+            # + CONFIG_THINLTO=y；本树先前只补了 LTO，CFI 漏了。
+            # 少这一个指针，struct module 在 syms/crcs/num_syms 之后所有字段
+            # 偏移全部错位，genksyms 算出的 module_layout CRC 随之改变。
+            # 而 vendor 的 camera.ko 的 __versions 第一项就是
+            # module_layout = 0x1b5583b8，check_modstruct_version() 在
+            # simplify_symbols 之前就比对它，不符直接 -ENOEXEC ——
+            # 表现就是 insmod 报 Exec format error、dmesg 一行都没有。
+            # CFI_CLANG 依赖 LTO_CLANG（上面已保证）、且要求 KASAN/KCSAN 关闭。
+            sed -i '/^CONFIG_CFI_CLANG/d; /^# CONFIG_CFI_CLANG is not set/d' "$DFC"
+            printf '\nCONFIG_CFI_CLANG=y\n# CONFIG_CFI_PERMISSIVE is not set\n' >> "$DFC"
+            echo "  已注入 CONFIG_CFI_CLANG=y（与原内核的 struct module 布局对齐）"
             sed -i '/CONFIG_KSU_SUSFS/d' "$DFC"
             # UTS_RELEASE 必须与 vendor 模块的 vermagic 第一段逐字一致，否则
             # camera.ko 会被 load_module 拒载，相机 HAL 起不来，App 报
@@ -1399,6 +1436,18 @@ jobs:
             echo "ERROR: CONFIG_MODULE_FORCE_LOAD 被打开了，会卡死开机第一屏" >&2
             exit 1
           fi
+          # struct module 布局必须与原内核逐项一致，否则 module_layout 的
+          # genksyms CRC 不同，vendor 模块会被 check_modstruct_version 拒载。
+          for kv in CONFIG_CFI_CLANG=y CONFIG_LTO_CLANG=y CONFIG_KALLSYMS=y \
+                    CONFIG_KALLSYMS_ALL=y CONFIG_TRACEPOINTS=y CONFIG_EVENT_TRACING=y; do
+            grep -q "^$kv$" out/.config \
+              || { echo "ERROR: $kv 没进 out/.config，struct module 布局会与原内核不一致" >&2; exit 1; }
+          done
+          if grep -q "^CONFIG_CFI_PERMISSIVE=y" out/.config; then
+            echo "ERROR: CFI_PERMISSIVE 不该打开（原内核是严格 CFI）" >&2
+            exit 1
+          fi
+          echo "  struct module 布局项已对齐（CFI_CLANG/LTO_CLANG/KALLSYMS/TRACE）"
           echo "  FORCE_LOAD 已确认关闭（避免强制载入不匹配模块导致 panic）"
           if ! grep -q '^CONFIG_LOCALVERSION="-qgki-odin-QiuChenly"$' out/.config; then
             echo "ERROR: CONFIG_LOCALVERSION 没进 out/.config，UTS_RELEASE 会对不上" >&2
