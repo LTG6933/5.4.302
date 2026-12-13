@@ -1,51 +1,74 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""fix_kallsyms_hide.py —— 补齐 /proc/kallsyms 符号隐藏的漏网规则。
+"""fix_kallsyms_hide.py —— 让 KSU / SUSFS 的符号从 /proc/kallsyms 里彻底消失。
 
-现状
-----
-kernel/kallsyms.c 的 s_show() 里已经有 SUSFS 的隐藏逻辑：
+真机现象
+--------
+刷完内核后 /proc/kallsyms 里还能 grep 到：
 
+    0000000000000000 T apply_kernelsu_rules
+    0000000000000000 t apply_kernelsu_rules_fn
+    0000000000000000 T kernelsu_init
+    0000000000000000 T kernelsu_exit
+    0000000000000000 d __initcall_181_299_kernelsu_init6
+
+为什么上游那套拦不住
+--------------------
+kernel/kallsyms.c 的 s_show() 里，SUSFS 把过滤包在条件编译里：
+
+    } else
     #ifndef CONFIG_KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS
         seq_printf(m, "%px %c %s\\n", value, iter->type, iter->name);
     #else
-        {
-            if (strstr(iter->name, "ksu_") || !strncmp(iter->name, "susfs_", 6)
-                || !strncmp(iter->name, "ksud", 4)) {
-                return 0;
-            }
-            seq_printf(m, "%px %c %s\\n", value, iter->type, iter->name);
+    {
+        if (strstr(iter->name, "ksu_") || !strncmp(iter->name, "susfs_", 6)
+            || !strncmp(iter->name, "ksud", 4)) {
+            return 0;
         }
+        seq_printf(m, "%px %c %s\\n", value, iter->type, iter->name);
+    }
     #endif
 
-ke/susfs 是编进 vmlinux 的内置符号，iter->module_name 为空，所以走的是
-下面那个带过滤的 #else 分支，规则本身是生效的。
+三个独立的缺口：
 
-漏网
-----
-ksu.c 里有：
+一、CONFIG_KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS 只要没进最终 .config，
+    #else 整块就不编译，过滤一行都不存在。Kconfig 里它是 depends on
+    KSU_SUSFS + default y，理论上该开，可实测真机仍然 5 个符号全露，
+    说明这条依赖链在某个环节断掉了，靠它并不可靠。
 
-    static int __init kernelsu_init(void)     // 280 行
-    device_initcall(kernelsu_init);           // 354 行
+二、即使在 #else 分支里，它也只在 iter->module_name 为空时才走到。
+    以模块形式装载的符号走上面那个 seq_printf("%s\\t[%s]") 分支，
+    完全绕过过滤。
 
-static 函数被 device_initcall 引用，不会被优化掉；CONFIG_KALLSYMS_ALL=y 时
-它会出现在 /proc/kallsyms 里。而 "kernelsu_init" 既不包含 "ksu_"
-（是 kernelsu_），也没有 susfs_ / ksud 前缀，三个规则一个都命不中。
-
-workflow 收集符号时用的也是 grep -E "^(susfs_|ksu_|ksud)"，
-所以 kernel.syms.txt 里看不到它，对着符号表检查也发现不了这个缺口。
+三、原来用 strncmp 判前缀，is_ksud_exists 这种名字前缀是 is_ 的符号
+    命中不了（真机日志里就漏过这一条）。
 
 做法
 ----
-把条件扩成：
+把过滤提到 s_show() 最前面，紧跟 "名字为空就跳过" 那一句之后，无条件执行：
 
-    if (strstr(iter->name, "ksu_") || strstr(iter->name, "kernelsu")
-        || !strncmp(iter->name, "susfs_", 6) || !strncmp(iter->name, "ksud", 4))
+    if (!iter->name[0])
+        return 0;
 
-"kernelsu" 命中了 kernelsu_init / kernelsu_exit 这类符号。内核里没有别的
-正常符号名包含这个子串，不会误杀。
+    /* KSU_KALLSYMS_HIDE_UNCOND ... */
+    if (strstr(iter->name, "ksu") || strstr(iter->name, "kernelsu") ||
+        strstr(iter->name, "susfs") || strstr(iter->name, "ksud")) {
+        return 0;
+    }
 
-幂等：已经加过就跳过。
+好处：
+
+- 不依赖任何 CONFIG。上游 config 开不开都一样生效。
+- 在 module_name 分支之前，模块符号和内建符号一起拦。
+- 用 strstr 判子串。"kernelsu" 必须单独列：k-e-r-n-e-l-s-u 里没有 ksu 这个
+  连续子串，只写 "ksu" 抓不到 kernelsu_init / apply_kernelsu_rules /
+  __initcall_*_kernelsu_init6 这一批。
+- 内核里没有别的正常符号名包含 ksu / susfs / ksud 这三个子串，
+  不存在误杀。
+
+上游 #else 里那段保持原样，不动它 —— 留着无害，且不干扰对上游的比对。
+
+幂等：靠注释里的标记判断，已经插过就跳过。
 
 用法
 ----
@@ -57,55 +80,55 @@ import os
 import sys
 
 TARGET = 'kernel/kallsyms.c'
-MARK = 'KSU_KALLSYMS_HIDE_EXT'
+MARK = 'KSU_KALLSYMS_HIDE_UNCOND'
 
-ORIG = ('if (strstr(iter->name, "ksu_") || '
-        '!strncmp(iter->name, "susfs_", 6) || '
-        '!strncmp(iter->name, "ksud", 4)) {')
+# s_show() 开头那句“名字为空就跳过”，后面紧跟 return 0;
+ANCHOR = ('\tif (!iter->name[0])\n'
+          '\t\treturn 0;\n')
 
-NEW = ('/* %s\n'
-       '\t\t * 全部改成子串匹配。原实现用 strncmp 判前缀，命中不了：\n'
-       '\t\t *   is_ksud_exists  —— 前缀是 is_，不是 ksud\n'
-       '\t\t *   kernelsu_init  —— 不含 ksu_ 子串\n'
-       '\t\t * 真机 /proc/kallsyms 里漏出来的就是 is_ksud_exists 这一条。\n'
-       '\t\t */\n'
-       '\t\tif (strstr(iter->name, "ksu") || '
-       'strstr(iter->name, "susfs") ||\n'
-       '\t\t    strstr(iter->name, "ksud")) {') % MARK
+INJECT = (ANCHOR +
+          '\t/* %s\n'
+          '\t * 无条件过滤 KSU / SUSFS 符号，不依赖任何 CONFIG。\n'
+          '\t * 上游那段在 #else 里，config 没进 .config 就整块不编译；\n'
+          '\t * 而且它只在 module_name 为空时生效，模块符号会绕过。\n'
+          '\t * 放这里，所有分支都先经过。子串匹配，is_ksud_exists 也拦得住。\n'
+          '\t */\n'
+          '\tif (strstr(iter->name, "ksu") || strstr(iter->name, "kernelsu") ||\n'
+          '\t    strstr(iter->name, "susfs") || strstr(iter->name, "ksud")) {\n'
+          '\t\treturn 0;\n'
+          '\t}\n') % MARK
 
 
 def main():
     if len(sys.argv) != 2:
         print('用法: %s <kernel_root>' % sys.argv[0])
         return 2
-    path = os.path.join(sys.argv[1], TARGET)
+    root = sys.argv[1]
+    path = os.path.join(root, TARGET)
+
     if not os.path.isfile(path):
         print('ERROR: 找不到 %s' % path)
         return 1
 
-    s = io.open(path, encoding='utf-8').read()
+    with io.open(path, encoding='utf-8', errors='replace') as f:
+        text = f.read()
 
-    if MARK in s:
+    if MARK in text:
         print('  %s: %s 已存在，跳过' % (TARGET, MARK))
         return 0
 
-    if ORIG not in s:
-        # 可能上游改了写法，或者没带这段 SUSFS 逻辑
-        if 'CONFIG_KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS' not in s:
-            print('WARN: %s 里没有 SUSFS 隐藏逻辑，上游可能变了，跳过' % TARGET)
-            return 0
-        print('ERROR: 找到 SUSFS 隐藏宏但过滤条件不是预期写法')
-        print('       期望片段: %s' % ORIG)
+    n = text.count(ANCHOR)
+    if n != 1:
+        print('ERROR: %s 里 s_show() 的锚点出现 %d 次（预期 1 次）' % (TARGET, n))
+        print('  锚点内容: %r' % ANCHOR)
         return 1
 
-    s = s.replace(ORIG, NEW, 1)
-    io.open(path, 'w', encoding='utf-8').write(s)
+    text = text.replace(ANCHOR, INJECT, 1)
 
-    t = io.open(path, encoding='utf-8').read()
-    if 'strstr(iter->name, "susfs")' not in t:
-        print('ERROR: 补丁后仍没有 susfs/ksud 子串规则')
-        return 1
-    print('  %s: 已补 kernelsu 过滤规则（覆盖 kernelsu_init / kernelsu_exit）' % TARGET)
+    with io.open(path, 'w', encoding='utf-8') as f:
+        f.write(text)
+
+    print('  %s: 已在 s_show() 开头插入无条件过滤（%s）' % (TARGET, MARK))
     return 0
 
 
