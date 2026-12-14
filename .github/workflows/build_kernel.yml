@@ -1362,31 +1362,43 @@ jobs:
           fi
           echo "=== MODULE_ARCH_VERMAGIC 已就位 ==="
 
-      - name: Align struct module layout (cfi_check field)
-        # 原移植内核 CONFIG_CFI_CLANG=y，struct module 里因此有一个
-        #     cfi_check_fn cfi_check;
-        # 本树不能开 CFI（clang 22 编 5.4 老式 -fsanitize=cfi，真机反复重启），
-        # 但那个字段必须在，否则 syms/crcs/num_syms 之后所有字段偏移整体错位
-        # 一个指针，genksyms 算出的 module_layout CRC 与 vendor 模块的
-        # 0x1b5583b8 不同，check_modstruct_version() 直接 -ENOEXEC。
-        # 这个步骤把 #else 分支补成等价的匿名函数指针，genksyms 展开后
-        # 两条分支是同一个 token 序列，CRC 因此一致，且不引入 CFI 运行时。
+      - name: Pin module_layout CRC instead of reshaping struct module
+        # 换成钉死 CRC，不再改 struct module 布局。
+        #
+        # kernel/module.c 末尾有个空函数 module_layout()，genksyms 只看它的
+        # 参数类型列表算哈希，结果挂到 __crc_module_layout 上。所以 struct module
+        # 的任何字段变化都会让这个 CRC 跟着变。
+        #
+        # 之前 fix_module_layout_cfi.py 的做法是补一个 cfi_check 字段，把 sizeof
+        # 从 888 撑到 896。这条路的代价已经实测出来：#150 #151 #155 #156 #157
+        # 全部 kernel_size=51870208，全部卡第一屏并黑屏。#157 只拒 camera、其余
+        # 模块全在，仍然黑屏 —— 那就与模块无关，是结构被撑大之后某处依赖旧偏移
+        # 的代码在启动时踩空。
+        #
+        # export.h 的 __CRC_SYMBOL 用的是 .weak __crc_module_layout，所以给一个
+        # 强定义就能覆盖 genksyms 算出的那份。值取 0x1b5583b8，即 vendor
+        # camera.ko 的 __versions 表里 module_layout 那一项，也是原内核唯一接受的值。
+        #
+        # 于是 struct module 保持 888 字节不动，启动路径回到原内核的形状，
+        # 而 module_layout 的 CRC 依然对得上。
         run: |
           cd kernel
-          KF2="${{ github.workspace }}/kernel_files"
-          if [ -f "$KF2/fix_module_layout_cfi.py" ]; then
-            /usr/bin/env python3 "$KF2/fix_module_layout_cfi.py" . || exit 1
+          KFP="${{ github.workspace }}/kernel_files"
+          if [ -f "$KFP/pin_module_layout_crc.py" ]; then
+            /usr/bin/env python3 "$KFP/pin_module_layout_crc.py" . || exit 1
           else
-            echo "ERROR: 缺 fix_module_layout_cfi.py，module_layout CRC 会对不上" >&2
+            echo "ERROR: 缺 pin_module_layout_crc.py" >&2
             exit 1
           fi
-          echo "=== cfi_check 字段确认 ==="
-          grep -n 'cfi_check' include/linux/module.h | head -6
-          if ! grep -q 'KSU_MODULE_LAYOUT_CFI_FIELD' include/linux/module.h; then
-            echo "ERROR: cfi_check 的等价字段没落进去" >&2
+          echo "=== 钉死确认 ==="
+          grep -n 'KSU_PINNED_MODULE_LAYOUT_CRC' kernel/module.c | head -2
+          grep -q '__visible unsigned long __crc_module_layout = 0x1b5583b8UL;' kernel/module.c \
+            || { echo "ERROR: __crc_module_layout 强定义没落地" >&2; exit 1; }
+          if grep -q 'KSU_MODULE_LAYOUT_CFI_FIELD' include/linux/module.h; then
+            echo "ERROR: module.h 里还有 cfi_check 字段，struct module 被撑大了" >&2
             exit 1
           fi
-          echo "=== struct module 布局已对齐 ==="
+          echo "  struct module 保持 888 字节，module_layout CRC 钉在 0x1b5583b8"
 
       - name: Keep CFI symbol name but drop the panic
         # camera.ko 的未定义符号是 __cfi_slowpath，这个名字只在 enforcing
@@ -1583,11 +1595,15 @@ jobs:
             echo "ERROR: module.c 里没有 __cfi_slowpath stub，camera.ko 会被 Unknown symbol 拒掉" >&2
             exit 1
           fi
-          if ! grep -q 'KSU_MODULE_LAYOUT_CFI_FIELD' include/linux/module.h; then
-            echo "ERROR: module.h 里没有 cfi_check 的等价字段" >&2
+          if grep -q 'KSU_MODULE_LAYOUT_CFI_FIELD' include/linux/module.h; then
+            echo "ERROR: module.h 里又出现 cfi_check 字段，struct module 会被撑大" >&2
             exit 1
           fi
-          echo "  CFI 已隔离（运行时关闭 + __cfi_slowpath stub 在 + cfi_check 字段在）"
+          if ! grep -q 'KSU_PINNED_MODULE_LAYOUT_CRC' kernel/module.c; then
+            echo "ERROR: module_layout CRC 没钉住" >&2
+            exit 1
+          fi
+          echo "  CFI 已隔离（运行时关闭 + __cfi_slowpath stub 在 + CRC 钉死 + 结构未撑大）"
           echo "  FORCE_LOAD 已确认关闭（避免强制载入不匹配模块导致 panic）"
           if ! grep -q '^CONFIG_LOCALVERSION="-qgki-odin-QiuChenly"$' out/.config; then
             echo "ERROR: CONFIG_LOCALVERSION 没进 out/.config，UTS_RELEASE 会对不上" >&2
