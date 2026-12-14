@@ -62,7 +62,16 @@ H_FILE = 'drivers/kernelsu/feature/selinux_hide.h'
 BOOT_EVENT = 'drivers/kernelsu/runtime/boot_event.c'
 
 INC = '#include "runtime/ksud_boot.h" /* %s */\n' % MARK
-INC_ANCHOR = '#include "util.h"\n'
+# 锚点不能只认 '#include "util.h"'。
+# Nova 上游改过 include 结构：早期版本有 util.h，
+# 现在的 selinux_hide.c 第一个 include 是 "selinux_hide.h"，
+# 后面跟 infra/symbol_resolver.h、selinux/sepolicy.h 等，util.h 没了。
+# 所以按优先级给几个候选，取第一个恰好出现一次的。
+INC_ANCHOR_CANDIDATES = [
+    '#include "selinux_hide.h"\n',
+    '#include "util.h"\n',
+    '#include "runtime/ksud_boot.h"\n',
+]
 
 PENDING = '''
 /* %s */
@@ -155,10 +164,18 @@ def main():
         print('%s: 已打过，跳过' % C_FILE)
     else:
         if 'runtime/ksud_boot.h' not in s:
-            if s.count(INC_ANCHOR) != 1:
-                print('ERROR: include 锚点出现 %d 次（期望 1）' % s.count(INC_ANCHOR))
+            anchor = None
+            for cand in INC_ANCHOR_CANDIDATES:
+                if s.count(cand) == 1:
+                    anchor = cand
+                    break
+            if anchor is None:
+                print('ERROR: include 锚点一个都没命中（期望某个候选出现 1 次）')
+                for cand in INC_ANCHOR_CANDIDATES:
+                    print('  候选 %-42r 出现 %d 次' % (cand, s.count(cand)))
                 return 1
-            s = s.replace(INC_ANCHOR, INC_ANCHOR + INC, 1)
+            s = s.replace(anchor, anchor + INC, 1)
+            print('  include 插在 %r 之后' % anchor.strip())
 
         if PENDING.strip() not in s:
             n = s.count('static DEFINE_MUTEX(selinux_hide_mutex);\n')

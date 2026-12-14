@@ -15,10 +15,10 @@ susfs_set_uname / susfs_add_sus_path_loop / susfs_add_sus_map
 
 三批内容
 --------
-1) uname 伪装
-   my_uname.release = 5.4.233-qgki-gef02e3e868c2
-   只改 uname(2) 的返回值，真实内核版本不动。version 段沿用真实的
-   utsname()->version，避免 /proc/version 里出现空串。
+1) uname 这一版不伪装
+   CONFIG_KSU_SUSFS_SPOOF_UNAME 已在 defconfig 里显式关闭，
+   my_uname 默认值和 newuname 钩子都不装。uname(2) 返回真实内核版本
+   5.4.302-11509ce9-g62792d2b61f7 与真实编译时间。
 
 2) 六条 sus_path_loop
    只把路径字符串挂到 LH_SUS_PATH_LOOP 链表上，不做任何路径解析，
@@ -56,17 +56,11 @@ BUILTIN_INIT = '''	INIT_WORK(&susfs_extra_works, susfs_run_extra_works);
 	 * /data/adb/susfsctl 与 /data/adb/post-fs-data.d/susfs.sh。
 	 * 详细说明见 kernel_files/susfs_builtin_defaults.py 文件头。
 	 */
-#ifdef CONFIG_KSU_SUSFS_SPOOF_UNAME
-	{
-		write_seqlock(&susfs_uname_seqlock);
-		strscpy(my_uname.release, "5.4.233-qgki-gef02e3e868c2", __NEW_UTS_LEN);
-		strscpy(my_uname.version, "#1 SMP PREEMPT Thu Apr 25 09:57:23 UTC 2024", __NEW_UTS_LEN);
-		write_sequnlock(&susfs_uname_seqlock);
-		static_branch_enable(&susfs_is_uname_spoof_buffer_set);
-		SUSFS_LOGI("builtin uname spoof: '%s' '%s'\\n",
-				my_uname.release, my_uname.version);
-	}
-#endif // #ifdef CONFIG_KSU_SUSFS_SPOOF_UNAME
+	/* uname / 构建时间这一版不伪装，这里不写任何 my_uname 默认值。
+	 * CONFIG_KSU_SUSFS_SPOOF_UNAME 在 defconfig 里已显式关闭，
+	 * newuname 钩子也不装，uname(2) 返回的是内核真实的
+	 * 5.4.302-11509ce9-g62792d2b61f7 与真实编译时间。
+	 */
 #ifdef CONFIG_KSU_SUSFS_SUS_PATH
 	{
 		/* /proc/mounts 不能放进来。它是 procfs 伪文件，SUSFS 另有
@@ -159,12 +153,19 @@ def main():
     if s.count(MARK) != 1:
         print('ERROR: 插入后 MARK 出现 %d 次（期望 1）' % s.count(MARK))
         return 1
-    for need in ('5.4.233-qgki-gef02e3e868c2',
-                 '"builtin sus_path_loop',
+    for need in ('"builtin sus_path_loop',
                  '"builtin sus_map',
                  'LH_SUS_PATH_LOOP'):
         if need not in s:
             print('ERROR: 插入后找不到 %s' % need)
+            return 1
+    # 这一版不伪装 uname，源码里不许出现硬编码的假版本串。
+    # 注意：my_uname / susfs_is_uname_spoof_buffer_set 是 SUSFS 原生标识符，
+    # 它们在 #ifdef CONFIG_KSU_SUSFS_SPOOF_UNAME 里，CONFIG 关掉就不编译，
+    # 源码里存在是正常的，不能拿它们当判据。
+    for badv in ('5.4.233-qgki-gef02e3e868c2', 'Apr 25 09:57:23 UTC 2024'):
+        if badv in s:
+            print('ERROR: fs/susfs.c 里还有硬编码假值 [%s]，这一版不伪装' % badv)
             return 1
     # 清单已按需求清空，反过来断言：八条旧路径一条都不许再出现。
     for path in ('"/data/adb"', '"/data/local"', '"/debug_ramdisk"',
@@ -183,7 +184,7 @@ def main():
 
     with io.open(p, 'w', encoding='utf-8') as f:
         f.write(s)
-    print('%s: 已写入内置默认值（uname 固定值；sus_path_loop / sus_map 清单为空）' % TARGET)
+    print('%s: 已写入内置默认值（uname 不伪装；sus_path_loop / sus_map 清单为空）' % TARGET)
     return 0
 
 

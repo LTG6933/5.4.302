@@ -70,7 +70,9 @@ extern void susfs_set_sus_path_uid_filter(void __user **user_info);
 extern void susfs_set_hide_sus_mnts_for_non_su_procs(void __user **user_info);
 extern void susfs_add_sus_kstat(void __user **user_info);
 extern void susfs_update_sus_kstat(void __user **user_info);
+#ifdef CONFIG_KSU_SUSFS_SPOOF_UNAME
 extern void susfs_set_uname(void __user **user_info);
+#endif
 extern void susfs_enable_log(void __user **user_info);
 extern void susfs_set_cmdline_or_bootconfig(void __user **user_info);
 extern void susfs_add_open_redirect(void __user **user_info);
@@ -103,9 +105,11 @@ int __nocfi susfs_dispatch_cmd(unsigned long cmd, void __user *arg)
 	case CMD_SUSFS_UPDATE_SUS_KSTAT:
 		susfs_update_sus_kstat((void __user **)&arg);
 		break;
+#ifdef CONFIG_KSU_SUSFS_SPOOF_UNAME
 	case CMD_SUSFS_SET_UNAME:
 		susfs_set_uname((void __user **)&arg);
 		break;
+#endif
 	case CMD_SUSFS_ENABLE_LOG:
 		susfs_enable_log((void __user **)&arg);
 		break;
