@@ -151,36 +151,13 @@ NEW = '''    /* KSU_APPDOMAIN_SELF_TRANSITION
      * 上两条只覆盖 untrusted_app。真机 catch：
      *     Cannot run program "sh": error=13 Permission denied
      *     java.lang.UNIXProcess.forkAndExec(Native Method)
-     * MT 管理器 targetSdk=28，实际域是 u:r:untrusted_app_27，
+     * targetSdk=28 以上的 App 实际落在 u:r:untrusted_app_27，
      * 在 KSud 的元组里 untrusted_app 与 untrusted_app_27 是两个独立主体，
-     * 给了前者不等于给了后者。它执行 /system/bin/sh（shell_exec）时
+     * 给了前者不等于给了后者。这类 App 执行 /system/bin/sh（shell_exec）时
      * 仍然 EACCES，所以这两个域都要写。
      */
     ksu_allow(db, "untrusted_app_27", "shell_exec", "file", "execute");
     ksu_allow(db, "untrusted_app_27", "shell_exec", "file", "entrypoint");
-    /* KSU_APPDATA_EXECUTE
-     * MT 管理器（域 u:r:untrusted_app_27）的终端模拟器把要执行的 shell
-     * 解压到自己的私有数据目录下：
-     *     /data/data/bin.mt.plus/...
-     * 这个位置的 SELinux 类型是 app_data_file，不是 apk_data_file，
-     * 也不是 shell_exec。所以前两组对它完全无效。
-     *
-     * 真机逐条验证（重启后规则清空、MT 不可用的基线，累积添加）：
-     *     allow untrusted_app_27 untrusted_app_27 process *        -> 无效
-     *     allow untrusted_app_27 apk_data_file file *              -> 无效
-     *     allow untrusted_app_27 app_data_file file *              -> 立刻恢复
-     * 确认拦点是 app_data_file 的 execute/entrypoint。
-     *
-     * 用户态表现：MT 终端面板报 exec("bash"): Permission denied。
-     * app 对自己私有目录本来就有 read/write/getattr，缺的正是 exec 这两项。
-     */
-    ksu_allow(db, "untrusted_app_27", "app_data_file", "file", "execute");
-    ksu_allow(db, "untrusted_app_27", "app_data_file", "file", "entrypoint");
-    /* 对称补齐：targetSdk >= 28 的 App 落在 untrusted_app 域时，
-     * 它执行自己私有目录里的 shell 同样需要这两条。 */
-    ksu_allow(db, "untrusted_app", "app_data_file", "file", "execute");
-    ksu_allow(db, "untrusted_app", "app_data_file", "file", "entrypoint");
-
     // allow all!
     ksu_allow(db, KERNEL_SU_DOMAIN, ALL, ALL, ALL);'''
 
@@ -220,12 +197,11 @@ def main():
         print('ERROR: KSU_SHELL_EXEC_ENTRYPOINT 标记数异常')
         return 1
     # 每条规则各出现一次
+    # app 私有目录（app_data_file）的执行权这一版不给，保持上游行为。
     for need, want in (('"shell_exec", "file", "execute"', 2),
                        ('"shell_exec", "file", "entrypoint"', 2),
                        ('"apk_data_file", "file", "entrypoint"', 2),
-                       ('"apk_data_file", "file", "execute"', 2),
-                       ('"app_data_file", "file", "execute"', 2),
-                       ('"app_data_file", "file", "entrypoint"', 2)):
+                       ('"apk_data_file", "file", "execute"', 2)):
         if s.count(need) != want:
             print('ERROR: %s 出现 %d 次（期望 %d）' % (need, s.count(need), want))
             return 1

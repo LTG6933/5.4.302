@@ -69,13 +69,7 @@ BUILTIN_INIT = '''	INIT_WORK(&susfs_extra_works, susfs_run_extra_works);
 #endif // #ifdef CONFIG_KSU_SUSFS_SPOOF_UNAME
 #ifdef CONFIG_KSU_SUSFS_SUS_PATH
 	{
-		/* 只放真正需要隐藏的四个路径。
-		 * 原 boot 实测：MT 管理器的 bash 在
-		 *   /data/user/0/bin.mt.plus/files/term/bin/bash
-		 * 也就是 /data/data/bin.mt.plus 下面，跟
-		 * /data/media/0/Android/data/bin.mt.plus 无关；
-		 * 而后者在原 boot 下是空目录，MT 根本不用它，放进来属于误加。
-		 * /proc/mounts 更不能放：它是 procfs 伪文件，SUSFS 另有
+		/* /proc/mounts 不能放进来。它是 procfs 伪文件，SUSFS 另有
 		 * sus_mount / mount_hide 专门处理它。挂在 sus_path_loop 上会让
 		 * 内核在它上面做循环挂载，任何读 /proc/mounts 的程序拿到的内容
 		 * 都会变形，bash 启动时正是靠它建路径判断，链条会断在这里。
@@ -182,7 +176,7 @@ def main():
         if shape not in s:
             print('ERROR: 空清单形态不对，找不到 %s' % shape)
             return 1
-    for bad in ('"/proc/mounts"', '"/data/media/0/Android/data/bin.mt.plus"'):
+    for bad in ('"/proc/mounts"',):
         if bad in s:
             print('ERROR: 该移除的路径仍在 s 里: %s' % bad)
             return 1
