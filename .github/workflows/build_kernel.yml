@@ -977,66 +977,52 @@ jobs:
               printf '\nCONFIG_LTO=y\nCONFIG_LTO_CLANG=y\nCONFIG_THINLTO=y\n' >> "$DFC"
               echo "  已注入 LTO（clang 22 full LTO）"
             fi
-            # CONFIG_CFI_CLANG 决定 struct module 里有没有这个指针：
+            # CONFIG_CFI_CLANG 决定 struct module 里有没有 cfi_check 这个指针：
             #     #ifdef CONFIG_CFI_CLANG
             #         cfi_check_fn cfi_check;
             #     #endif
-            # 原移植内核开了它，所以原内核的 struct module 带这一个字段；
-            # 少掉它，syms/crcs/num_syms 之后所有字段偏移整体错位一个指针，
-            # genksyms 算出的 module_layout CRC 就与 vendor 模块的
-            # 0x1b5583b8 不同，check_modstruct_version() 在 simplify_symbols
-            # 之前直接 -ENOEXEC —— insmod 报 Exec format error 且 dmesg 全空。
             #
-            # 这一项必须开，而且必须是 enforcing（CFI_PERMISSIVE 关），
-            # 原因不是 struct module 布局，是 vendor camera.ko 的符号依赖：
+            # 这一项必须关。三次实测：
+            #   #134  关 CFI，888 字节，Image 51802624   正常开机
+            #   #150  CFI + 手工补 cfi_check 凑 896，51870208   卡第一屏
+            #   #165  CFI 真开，896，57700864                  卡第一屏、黑屏、反复重启
+            # 只要 struct module 到 896 就卡，跟怎么到 896 的无关。
             #
-            #   camera.ko 的未定义符号里有 __cfi_slowpath
+            # 卡在哪里：CFI 校验失败的含义就是「这个函数指针的类型不对」，
+            # 既然类型不对，后面三种处理没有一种成立：
+            #   panic    CONFIG_PANIC_TIMEOUT=-1，进了 panic 停住不重启      #149
+            #   WARN     警告完控制流继续，照样去调非法目标，真 oops 反复重启  #154
+            #            空操作   不警告也不停，把错误类型的指针当正确的调用，
+            #            内存被踩坏，黑屏、反复重启                          #165
             #
-            # 而 kernel/Makefile:108 是 obj-$(CONFIG_CFI_CLANG) += cfi.o，
-            # CFI 关掉时 cfi.o 根本不编译，__cfi_slowpath 不存在，camera.ko
-            # 在 simplify_symbols 阶段就以 Unknown symbol 被拒 —— 相机永远
-            # 起不来（#147 / #151 就是这个状态）。
+            # 为什么会失败：内核用 clang 22 编，vendor 模块用 clang 18 编，
+            # 两边 CFI 类型哈希算法不同，任何跨模块调用都必然校验不过。
+            # 这不是补哪个函数就能修好的问题，只要开着 CFI 就一定会撞上。
             #
-            # 而 cfi.c 里符号名由 CONFIG_CFI_PERMISSIVE 决定：
-            #   permissive → __cfi_slowpath_diag
-            #   enforcing  → __cfi_slowpath      ← camera.ko 要的是这个
-            # 所以 CFI_PERMISSIVE 必须关。
+            # 关掉 CFI 之后 struct module 是 888 字节，genksyms 算出的
+            # module_layout CRC 会变，而 vendor 模块的 __versions 里记的是
+            # 0x1b5583b8。这一项单独由 pin_module_layout_crc.py 用强定义钉回去：
+            #     __visible unsigned long __crc_module_layout = 0x1b5583b8UL;
+            # 于是 check_modstruct_version() 照样通过，整批 vendor 模块正常加载。
             #
-            # 但 enforcing 下 handle_cfi_failure() 原本是 panic()，#149 开了
-            # CFI_CLANG=y 就卡在第一屏，正是撞在这儿。解法由
-            # patch_cfi_no_panic.py 完成：名字不动，把 panic 换成 WARN。
-            # 结论修正：CFI 必须开，不能关。
+            # 这个 CRC 是原内核给**所有** vendor 模块生成的，不是某一个模块的值。
+            # wifi、显示、音频、传感器、触控这些全靠它过第一道检查，
+            # 所以这一条无论如何都要保留，跟相机没有关系。
             #
-            # 之前一直写成关闭，理由写的是「clang 22 的 CFI 运行时与 clang 18 模块
-            # 类型哈希不一致」。那个理由本身没错，但代价算错了：
-            #
-            #   开 CFI  → struct module = 896 → module_layout CRC = 0x1b5583b8
-            #             vendor 模块的 __versions 对得上，模块能进内核
-            #             代价是 handle_cfi_failure() 里原本的 panic 会在开机路径炸
-            #
-            #   关 CFI  → struct module = 888 → module_layout CRC 变了
-            #             第 4004 行 if (!check_modstruct_version(...)) → -ENOEXEC
-            #             一行日志都不打，用户态只看到 insmod: Exec format error
-            #             /proc/modules 永远是空的
-            #
-            # 后者的代价是整批 vendor 模块进不来，相机必然不通；前者的代价只是
-            # 那一个 panic。而 panic 是可以改掉的 —— patch_cfi_noop.py 把
-            # handle_cfi_failure() 改成空操作，#154 试过的 WARN 不行（警告完控制流
-            # 继续，照样去调非法目标，真 oops），空操作才是对的：校验不过就返回，
-            # 调用方那条指令照常执行。
-            #
-            # 符号名那边也一起对上：CFI_PERMISSIVE 关（enforcing）时 cfi.c 导出的是
-            # __cfi_slowpath，正是 camera.ko 的未定义符号；permissive 会导出
-            # __cfi_slowpath_diag，#149 那个带冒号的 "CFI failure (target: %pS):"
-            # 就是 permissive 分支的格式串。
+            # 相机链那几个模块（camera / leds-qti-flash / hwid / apr_dlkm /
+            # camerallog）按 -qgki-odin-QiuChenly 编，vermagic 第一段与本内核的
+            # -11509ce9-g62792d2b61f7 不同。以前靠白名单跳过比较，现在白名单删了，
+            # 它们会被拒载 —— 这是刻意的，相机那条线走改 APK，内核不为它开口子。
+            # 其余一百多个 vendor 模块 vermagic 与本内核一致，照常加载。
+
             sed -i '/^CONFIG_CFI_CLANG=y/d' "$DFC"
             sed -i '/^# CONFIG_CFI_CLANG is not set/d' "$DFC"
             sed -i '/^CONFIG_CFI_PERMISSIVE=y/d' "$DFC"
             sed -i '/^# CONFIG_CFI_PERMISSIVE is not set/d' "$DFC"
-            echo 'CONFIG_CFI_CLANG=y' >> "$DFC"
+            echo '# CONFIG_CFI_CLANG is not set' >> "$DFC"
             echo '# CONFIG_CFI_PERMISSIVE is not set' >> "$DFC"
-            echo "  CONFIG_CFI_CLANG=y（struct module 896 字节，module_layout CRC 才对得上 0x1b5583b8）"
-            echo "  CONFIG_CFI_PERMISSIVE 关闭（导出 __cfi_slowpath，camera.ko 要的就是这个名字）"
+            echo "  CONFIG_CFI_CLANG 关闭（struct module 888 字节，开机路径回到 #134 的形状）"
+            echo "  module_layout CRC 钉在 0x1b5583b8（vendor 模块第一道检查靠它过）"
             sed -i '/CONFIG_KSU_SUSFS/d' "$DFC"
             # UTS_RELEASE 必须与 vendor 模块的 vermagic 第一段逐字一致，否则
             # camera.ko 会被 load_module 拒载，相机 HAL 起不来，App 报
@@ -1049,7 +1035,7 @@ jobs:
             # 这里必须是 #134 实测能开机的那个值。
             # initramfs 里的模块按它编，vermagic 里带的就是这一段；
             # 改成 -qgki-odin-QiuChenly 之后第一段加载失败，卡开机第一屏。
-            # vendor 那边（camera 等）的 vermagic 差异交给 allow_vendor_modules.py
+            # vendor 那边（camera 等）的 vermagic 差异留在原逻辑里，不为它们开口子
             # 在 check_modinfo() 里单点放行，不动这一行。
             OPTS="CONFIG_LOCALVERSION=\"-11509ce9-g62792d2b61f7\""
             # 曾经在这里注入 CONFIG_MODULE_FORCE_LOAD=y：原移植内核该值为 y，
@@ -1514,113 +1500,6 @@ jobs:
           fi
           echo "  struct module 保持 888 字节，module_layout CRC 钉在 0x1b5583b8"
 
-      - name: Make CFI failure a no-op, keep CFI itself on
-        # CFI 这次是开着的（CONFIG_CFI_CLANG=y），cfi.c 会被编进来，
-        # __cfi_slowpath 由它自己定义。所以这一节只管一件事：把失败处理改成空操作。
-        #
-        # 三种处理的实测结果：
-        #   panic   #149  进了 panic 就卡第一屏（CONFIG_PANIC_TIMEOUT=-1，不重启）
-        #   WARN    #154  警告完控制流继续，照样去调那个非法目标，真 oops，反复重启
-        #   空操作         校验不过就返回，调用方那条指令照常执行
-        #
-        # __cfi_slowpath() 的职责只是校验，校验不过时它没有义务纠正或阻断调用。
-        run: |
-          cd kernel
-          KF4="${{ github.workspace }}/kernel_files"
-          if [ -f "$KF4/patch_cfi_noop.py" ]; then
-            /usr/bin/env python3 "$KF4/patch_cfi_noop.py" . || exit 1
-          else
-            echo "ERROR: 缺 patch_cfi_noop.py" >&2
-            exit 1
-          fi
-          echo "=== 空操作确认 ==="
-          grep -q 'KSU_CFI_NOOP' kernel/cfi.c \
-            || { echo "ERROR: handle_cfi_failure 没改成空操作" >&2; exit 1; }
-          if awk '/handle_cfi_failure\(void \*ptr\)/,/^}/' kernel/cfi.c | grep -qE 'panic\(|WARN_RATELIMIT\('; then
-            echo "ERROR: handle_cfi_failure 里还有 panic 或 WARN" >&2
-            exit 1
-          fi
-          echo "  handle_cfi_failure 已是空操作，CFI 保持开启"
-
-      - name: Verify __cfi_slowpath comes from cfi.c, not from a stub
-        # CFI 关闭时这一节原本要往 module.c 里塞一个空 __cfi_slowpath 当 stub。
-        # 现在 CFI 开着，cfi.c 自己就定义它（kernel/Makefile 的
-        # obj-$(CONFIG_CFI_CLANG) += cfi.o），再塞一个会重复定义、链接失败。
-        #
-        # 这一节改成只做校验：确认 cfi.c 里确实有 __cfi_slowpath 这个定义，
-        # 并且 module.c 里没有残留的 stub。
-        run: |
-          cd kernel
-          grep -q 'KSU_CFI_SLOWPATH_STUB' kernel/module.c 2>/dev/null \
-            && { echo "ERROR: module.c 里还有 stub，CFI 开着会重复定义" >&2; exit 1; } || true
-          echo "=== __cfi_slowpath 定义确认 ==="
-          # 这棵树里符号名是宏映射出来的，源码里的函数叫 cfi_slowpath_handler：
-          #     #ifdef CONFIG_CFI_PERMISSIVE
-          #     #define cfi_slowpath_handler  __cfi_slowpath_diag
-          #     #else
-          #     #define cfi_slowpath_handler  __cfi_slowpath      ← enforcing，我们要这条
-          #     #endif
-          #     void cfi_slowpath_handler(uint64_t id, void *ptr, void *diag) { ... }
-          #     EXPORT_SYMBOL_GPL(cfi_slowpath_handler);
-          # 所以直接 grep __cfi_slowpath 的函数定义是找不到的，要认宏那一条。
-          grep -q '#define cfi_slowpath_handler	__cfi_slowpath$' kernel/cfi.c \
-            || { echo "ERROR: 没找到 enforcing 分支的宏映射（cfi_slowpath_handler → __cfi_slowpath）" >&2; exit 1; }
-          # 源码里两个分支的宏都写着（条件编译），所以不能因为看见 _diag 那条就报错。
-          # 真正决定导出名的是 out/.config 里 CONFIG_CFI_PERMISSIVE 有没有被打开，
-          # 那一条在下面 .config 校验里查，这里不再重复判断。
-          grep -q 'void cfi_slowpath_handler(uint64_t id, void \*ptr, void \*diag)' kernel/cfi.c \
-            || { echo "ERROR: cfi.c 里没有 cfi_slowpath_handler 的定义" >&2; exit 1; }
-          grep -q 'EXPORT_SYMBOL_GPL(cfi_slowpath_handler);' kernel/cfi.c \
-            || { echo "ERROR: cfi_slowpath_handler 没导出" >&2; exit 1; }
-          echo "  __cfi_slowpath 由 cfi.c 的 cfi_slowpath_handler 经宏导出"
-          echo "  camera.ko 里的未定义符号 __cfi_slowpath 能解析到这里"
-
-      - name: Allow the camera chain's vendor modules through vermagic
-        # 前面几版一直卡开机第一屏，真因在下面这条实测结论里：
-        #
-        #   在 #134（能开机）上跑 insmod，两个模块都是
-        #       Exec format error
-        #   dmesg 里一条 camera / Unknown symbol / disagrees 都没有。
-        #   这是 check_modinfo() 里 try_to_force_load() 返回 -ENOEXEC 的静默特征。
-        #   连 leds-qti-flash 也被拒，说明被拒的是「整批 vendor 模块」。
-        #
-        # 之所以被拒，是因为 CONFIG_LOCALVERSION 被改成了 -qgki-odin-QiuChenly
-        # 去迁就 vendor 模块，可 initramfs 里的模块是按 -11509ce9-g62792d2b61f7
-        # 编的，改完之后第一段自己先匹配不上，于是卡在第一屏。
-        #
-        #   #134  LOCALVERSION=-11509ce9-g62792d2b61f7  第一段正常，能开机
-        #                                                 但 vendor 模块被拒
-        #   #161  LOCALVERSION=-qgki-odin-QiuChenly      vendor 匹配了
-        #                                                 但第一段失败，卡第一屏
-        #
-        # 所以这一轮两头都不动：LOCALVERSION 退回能开机那个值，vendor 模块的
-        # vermagic 差异在 check_modinfo() 里单点放行。
-        #
-        # 也不再沿用「拒 camera」的黑名单。#157 只拒 camera、其余全放，仍然卡屏；
-        # 现在一个都不拒，只让白名单里的名字跳过 vermagic 比较。
-        #
-        # 锚点选在 int err; 之后。这棵树是 -std=gnu89（Makefile:491），
-        # 语句后面再出现声明会直接编译失败，所以不能插在函数体最前面。
-        run: |
-          cd kernel
-          KF3="${{ github.workspace }}/kernel_files"
-          if [ -f "$KF3/allow_vendor_modules.py" ]; then
-            /usr/bin/env python3 "$KF3/allow_vendor_modules.py" . || exit 1
-          else
-            echo "ERROR: 缺 allow_vendor_modules.py" >&2
-            exit 1
-          fi
-          echo "=== 白名单确认 ==="
-          grep -q 'KSU_ALLOW_VENDOR_MODULES' kernel/module.c \
-            || { echo "ERROR: 白名单没落地" >&2; exit 1; }
-          grep -q 'ksu_allow\[ksu_i\]' kernel/module.c \
-            || { echo "ERROR: 比较循环没落地" >&2; exit 1; }
-          # 注入点必须在 int err; 之后，否则 gnu89 下声明后置会编译失败
-          awk '/^static int check_modinfo\(/,/^}/' kernel/module.c \
-            | grep -n 'KSU_ALLOW_VENDOR_MODULES\|int err;' | head -4
-          echo "  白名单：camera leds-qti-flash hwid apr_dlkm camerallog 跳过 vermagic"
-          echo "  LOCALVERSION 未改动，第一段 initramfs 的模块照常匹配"
-
       - name: Drop the + suffix from UTS_RELEASE
         # scripts/setlocalversion 末尾有一段：工作树只要有未提交改动，就在
         # UTS_RELEASE 后面追加一个 "+"。我们在编译前改了 susfs.c、kallsyms.c、
@@ -1718,42 +1597,36 @@ jobs:
             grep -q "^$kv$" out/.config \
               || { echo "ERROR: $kv 没进 out/.config，struct module 布局会与原内核不一致" >&2; exit 1; }
           done
-          # CFI 这次必须开着，四个条件一个都不能少，缺哪个都应验过卡屏：
+          # CFI 必须关着。这是 #165 实测结论：CFI 开着（struct module 896）
+          # 卡开机第一屏、黑屏、反复重启；888 那版能正常进系统。
           #
-          #   CFI_CLANG=y        struct module 896 字节，module_layout CRC = 0x1b5583b8
-          #   CFI_PERMISSIVE 关   cfi.c 导出 __cfi_slowpath，camera.ko 要的就是这个名字
-          #   handle_cfi_failure  空操作，不 panic（#149 卡屏）也不 WARN（#154 反复重启）
-          #   module.c 无 stub     CFI 开着时 cfi.c 自己定义 __cfi_slowpath，重复会链接失败
-          if ! grep -q "^CONFIG_CFI_CLANG=y" out/.config; then
-            echo "ERROR: CONFIG_CFI_CLANG 没开，struct module 只有 888 字节" >&2
-            echo "       module_layout CRC 会变，整批 vendor 模块被 -ENOEXEC 静默拒掉" >&2
+          # 根因不是布局，是 clang 版本差：内核 clang 22，vendor 模块 clang 18，
+          # 类型哈希算法不同，跨模块调用必然 CFI 校验失败。而 CFI 失败的含义
+          # 就是「这个函数指针类型不对」，panic / WARN / 空操作三种处理都不成立：
+          #   panic   卡第一屏
+          #   WARN    继续调非法目标，oops 反复重启（#154）
+          #   空操作  把错误类型的指针当正确的用，内存破坏，反复重启（#165）
+          #
+          # 关 CFI 之后 struct module 是 888 字节，靠 pin_module_layout_crc.py
+          # 把 CRC 钉在 0x1b5583b8，vendor 模块的 module_layout 那一项照样对得上。
+          if grep -q "^CONFIG_CFI_CLANG=y" out/.config; then
+            echo "ERROR: CONFIG_CFI_CLANG 被打开了，会卡第一屏" >&2
             exit 1
           fi
-          if grep -q "^CONFIG_CFI_PERMISSIVE=y" out/.config; then
-            echo "ERROR: CONFIG_CFI_PERMISSIVE 被打开，导出名会变成 __cfi_slowpath_diag" >&2
-            exit 1
-          fi
-          if grep -q 'KSU_CFI_SLOWPATH_STUB' kernel/module.c; then
-            echo "ERROR: module.c 里还有 __cfi_slowpath stub，CFI 开着会重复定义" >&2
-            exit 1
-          fi
-          if ! grep -q 'KSU_CFI_NOOP' kernel/cfi.c; then
-            echo "ERROR: handle_cfi_failure 没改成空操作" >&2
-            exit 1
-          fi
-          if awk '/handle_cfi_failure\(void \*ptr\)/,/^}/' kernel/cfi.c | grep -qE 'panic\(|WARN_RATELIMIT\('; then
-            echo "ERROR: handle_cfi_failure 里还有 panic 或 WARN" >&2
+          if ! grep -q "^# CONFIG_CFI_CLANG is not set" out/.config; then
+            echo "ERROR: out/.config 里没有 CONFIG_CFI_CLANG 的关闭项" >&2
+            grep -E "CFI_CLANG" out/.config || true
             exit 1
           fi
           if grep -q 'KSU_MODULE_LAYOUT_CFI_FIELD' include/linux/module.h; then
-            echo "ERROR: module.h 里有人手工塞了 cfi_check 字段，CFI 开着时它是原生的" >&2
+            echo "ERROR: module.h 里有人手工塞了 cfi_check 字段，struct module 会被撑到 896" >&2
             exit 1
           fi
           if ! grep -q 'KSU_PINNED_MODULE_LAYOUT_CRC' kernel/module.c; then
-            echo "ERROR: module_layout CRC 没钉住" >&2
+            echo "ERROR: module_layout CRC 没钉住，整批 vendor 模块会被 -ENOEXEC 静默拒掉" >&2
             exit 1
           fi
-          echo "  CFI 开启 + enforcing（__cfi_slowpath）+ 失败空操作 + 无 stub + CRC 钉死"
+          echo "  CFI 关闭（888 字节）+ module_layout CRC 钉在 0x1b5583b8"
           echo "  FORCE_LOAD 已确认关闭（避免强制载入不匹配模块导致 panic）"
           if ! grep -q '^CONFIG_LOCALVERSION="-11509ce9-g62792d2b61f7"$' out/.config; then
             echo "ERROR: CONFIG_LOCALVERSION 没进 out/.config，UTS_RELEASE 会对不上" >&2
