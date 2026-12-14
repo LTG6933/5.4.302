@@ -227,14 +227,21 @@ jobs:
               || { echo "ERROR: uname version 没写进去"; exit 1; }
             grep -q "static_branch_enable(&susfs_is_uname_spoof_buffer_set)" fs/susfs.c \
               || { echo "ERROR: uname spoof static key 没打开，newuname hook 不会替换"; exit 1; }
-            test "$(grep -c 'builtin_loop_paths\[' fs/susfs.c)" -ge 2 \
-              || { echo "ERROR: sus_path_loop 的路径没写进去"; exit 1; }
-            # 四条保留项必须在
-            grep -q '"/data/adb"' fs/susfs.c \
-              && grep -q '"/data/local"' fs/susfs.c \
-              && grep -q '"/debug_ramdisk"' fs/susfs.c \
-              && grep -q '"/sys/kernel/tracing"' fs/susfs.c \
-              || { echo "ERROR: sus_path_loop 四条保留路径缺失"; exit 1; }
+            # 清单已按需求清空：两个数组保留结构，但元素为空。
+            # ARRAY_SIZE 为 0，填表那次 for 一次都不执行，不预置任何路径。
+            grep -q 'builtin_loop_paths\[\] = { }' fs/susfs.c \
+              || { echo "ERROR: sus_path_loop 清单不是空数组形态"; exit 1; }
+            grep -q 'builtin_map_paths\[\] = { }' fs/susfs.c \
+              || { echo "ERROR: sus_map 清单不是空数组形态"; exit 1; }
+            # 八条旧路径一条都不许残留
+            for P8 in "/data/adb" "/data/local" "/debug_ramdisk" \
+                      "/sys/kernel/tracing" "/dev/mnt/" "/vendor/bin/"; do
+              if grep -qF "\"$P8\"" fs/susfs.c; then
+                echo "ERROR: 清单应为空，但 $P8 仍在 fs/susfs.c 里" >&2
+                exit 1
+              fi
+            done
+            echo "  sus_path_loop / sus_map 清单为空（不预置路径）"
             # 两条误加的必须不在。/proc/mounts 是 procfs 伪文件，SUSFS 另有
             # sus_mount / mount_hide 专门处理它，挂在 sus_path_loop 上会做循环
             # 挂载，读 /proc/mounts 的程序拿到的内容变形，bash 启动靠它建路径
