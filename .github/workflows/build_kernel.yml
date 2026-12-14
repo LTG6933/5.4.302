@@ -254,12 +254,21 @@ jobs:
             if grep -q '^[[:space:]]*"/data/media/0/Android/data/bin.mt.plus",' fs/susfs.c; then
               echo "ERROR: /data/media/0/Android/data/bin.mt.plus 仍在 sus_path_loop 里" >&2; exit 1
             fi
-            # builtin_map_paths 在源码里只出现两处：定义一次、kern_path 引用一次
-            test "$(grep -c 'builtin_map_paths\[' fs/susfs.c)" -ge 2 \
-              || { echo "ERROR: sus_map 的四条路径没写进去"; exit 1; }
-            grep -q '"/dev/mnt/"' fs/susfs.c && grep -q '"/vendor/bin/"' fs/susfs.c \
-              || { echo "ERROR: sus_map 路径清单不完整"; exit 1; }
-            echo "  susfs 内置默认值已就位（uname + 4 loop + 4 map）"
+            # 清单已清空：两个数组仍是空形态，八条旧路径不许残留。
+            # 这一处与前面那段（约 230 行）判据相同，两处都必须过，
+            # 只要有一处还按旧清单断言，构建就会停在这里。
+            grep -q 'builtin_map_paths\[\] = { }' fs/susfs.c \
+              || { echo "ERROR: sus_map 清单不是空数组形态"; exit 1; }
+            grep -q 'builtin_loop_paths\[\] = { }' fs/susfs.c \
+              || { echo "ERROR: sus_path_loop 清单不是空数组形态"; exit 1; }
+            for P8 in "/data/adb" "/data/local" "/debug_ramdisk" \
+                      "/sys/kernel/tracing" "/dev/mnt/" "/vendor/bin/"; do
+              if grep -qF "\"$P8\"" fs/susfs.c; then
+                echo "ERROR: 清单应为空，但 $P8 仍在 fs/susfs.c 里" >&2
+                exit 1
+              fi
+            done
+            echo "  susfs 内置默认值已就位（uname 固定值；loop / map 清单为空）"
             # 关掉 ENABLE_LOG 之后 #else 分支缺 SUSFS_LOGI_RL / SUSFS_LOGE_RL，
             # 而源码里有 4 处调用，不补就是未定义标识符，编译直接失败。
             python3 "$KF/fix_susfs_log_macros.py" . || exit 1
