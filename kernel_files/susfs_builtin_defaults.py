@@ -16,7 +16,7 @@ susfs_set_uname / susfs_add_sus_path_loop / susfs_add_sus_map
 三批内容
 --------
 1) uname 伪装
-   my_uname.release = 5.4.302-qgki-odin-QiuChenly
+   my_uname.release = 5.4.233-qgki-gef02e3e868c2
    只改 uname(2) 的返回值，真实内核版本不动。version 段沿用真实的
    utsname()->version，避免 /proc/version 里出现空串。
 
@@ -59,8 +59,8 @@ BUILTIN_INIT = '''	INIT_WORK(&susfs_extra_works, susfs_run_extra_works);
 #ifdef CONFIG_KSU_SUSFS_SPOOF_UNAME
 	{
 		write_seqlock(&susfs_uname_seqlock);
-		strscpy(my_uname.release, "5.4.302-qgki-odin-QiuChenly", __NEW_UTS_LEN);
-		strscpy(my_uname.version, "#1 SMP PREEMPT Mon Dec 8 17:39:32 UTC 2025", __NEW_UTS_LEN);
+		strscpy(my_uname.release, "5.4.233-qgki-gef02e3e868c2", __NEW_UTS_LEN);
+		strscpy(my_uname.version, "#1 SMP PREEMPT Thu Apr 25 09:57:23 UTC 2024", __NEW_UTS_LEN);
 		write_sequnlock(&susfs_uname_seqlock);
 		static_branch_enable(&susfs_is_uname_spoof_buffer_set);
 		SUSFS_LOGI("builtin uname spoof: '%s' '%s'\\n",
@@ -172,7 +172,7 @@ def main():
     if s.count(MARK) != 1:
         print('ERROR: 插入后 MARK 出现 %d 次（期望 1）' % s.count(MARK))
         return 1
-    for need in ('5.4.302-qgki-odin-QiuChenly',
+    for need in ('5.4.233-qgki-gef02e3e868c2',
                  '"builtin sus_path_loop',
                  '"builtin sus_map',
                  'LH_SUS_PATH_LOOP'):
