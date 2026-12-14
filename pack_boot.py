@@ -46,14 +46,30 @@ OFF_HEADER_VERSION = 0x28
 
 # 往 cmdline 里注入的参数。
 #
-# force_feature=selinux_hide:0 —— 开机时把 KSU 的 selinux_hide 特性强制关掉。
-# 它 hook 了 selinux_setprocattr，MT 管理器启动终端子进程时写
+# 默认不注入任何东西。
+#
+# 原因：/proc/cmdline 是 0444，任何 app 都能 cat 出来。之前这里固定写
+#     force_feature=selinux_hide:0
+# 这条是 KSU 的 module_param_cb，内核侧 policy/feature.c 从命令行解析，
+# 语义是「强制把 selinux_hide 锁成 0，并拒绝 userspace 用 SET_FEATURE 改」。
+# 但它把 selinux_hide 这个框架内部的特性名直接暴露在 /proc/cmdline 里，
+# 读一眼就知道这台机器装了 KSU 系的东西。原厂 boot.img 的 cmdline 没有这串。
+#
+# 为什么原来要加：
+# selinux_hide 会 hook selinux_setprocattr。终端类程序启动子进程时写
 # /proc/self/attr/current 切域，被这个 hook 伪造成别的值，子进程实际域和
-# 它以为的不一致，exec bash 就失败。真机表现：MT 终端报
+# 它以为的不一致，exec bash 就失败：
 #   CANNOT LINK EXECUTABLE "bash": library "libandroid-support.so" not found
-# 而管理器里那个「隐藏 SELinux 修改」开关关掉就恢复正常 —— 关开关就是
-# 这个参数的运行时版本，但重启后管理器可能又把它打开，所以写进 cmdline 锁死。
-INJECT_CMDLINE = 'force_feature=selinux_hide:0'
+# 管理器里把「隐藏 SELinux 修改」关掉就恢复正常 —— 关开关就是这个参数的
+# 运行时版本。写进 cmdline 是为了重启后不被管理器再打开。
+#
+# 所以这是个取舍：
+#   留空       -> /proc/cmdline 干净，但如果某个开关把 selinux_hide 打开，
+#                 用 bash 的程序可能报上面那个错
+#   填那串     -> selinux_hide 被锁死，但 cmdline 暴露框架名
+#
+# 需要恢复时把它填回来即可，下面的注入逻辑会幂等处理。
+INJECT_CMDLINE = ''
 
 
 def cmdline_region(header):
@@ -157,8 +173,16 @@ def main():
         errs.append('输出长度不符')
     coff, csize, _ver = cmdline_region(out)
     got = bytes(out[coff:coff + csize]).split(b'\0')[0].decode('utf-8', 'replace')
-    if INJECT_CMDLINE not in got.split():
-        errs.append('cmdline 里没有 %s' % INJECT_CMDLINE)
+    # INJECT_CMDLINE 为空时不做这条校验。
+    # '' not in list 恒为真，不加判断会每次误报「cmdline 里没有 」。
+    if INJECT_CMDLINE:
+        if INJECT_CMDLINE not in got.split():
+            errs.append('cmdline 里没有 %s' % INJECT_CMDLINE)
+    else:
+        # 空注入时反过来断言：命令里不许出现 force_feature=，
+        # 那是 KSU 的模块参数，出现在 0444 的 /proc/cmdline 里就等于自报家门
+        if 'force_feature=' in got:
+            errs.append('cmdline 里仍然有 force_feature=，会把 KSU 暴露给任何 app')
     # ramdisk 的 gzip 流必须能在输出里原样找到并解压
     pos = out.find(rest, PAGE + len(image))
     if pos < 0:
@@ -166,9 +190,11 @@ def main():
     if errs:
         print('ERROR: 自检未通过 -> %s' % '; '.join(errs))
         return 1
+    tail = ('cmdline 未注入额外参数' if not INJECT_CMDLINE
+            else 'cmdline 已注入 %s' % INJECT_CMDLINE)
     print('  自检通过：kernel_size=%d ramdisk_size=%d 段边界自洽，'
-          '内核段之后 %d B 逐字节一致，cmdline 已注入 force_feature'
-          % (len(image), rsize, len(rest)))
+          '内核段之后 %d B 逐字节一致，%s'
+          % (len(image), rsize, len(rest), tail))
     return 0
 
 
