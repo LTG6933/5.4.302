@@ -34,6 +34,11 @@ on:
         type: boolean
         required: false
         default: true
+      fake_cc_version:
+        description: 覆盖 dmesg 第一行里 (clang version ...) 那段的字符串。留空 = 显示真实编译器
+        type: string
+        required: false
+        default: ''
       anykernel_zip:
         description: 是否用树内 AnyKernel3 打可刷 zip
         type: boolean
@@ -261,7 +266,7 @@ jobs:
                 exit 1
               fi
             done
-            echo "  susfs 内置默认值已就位（uname 固定值；loop / map 清单为空）"
+            echo "  susfs 内置默认值已就位（uname 不伪装；loop / map 清单为空）"
             # 关掉 ENABLE_LOG 之后 #else 分支缺 SUSFS_LOGI_RL / SUSFS_LOGE_RL，
             # 而源码里有 4 处调用，不补就是未定义标识符，编译直接失败。
             python3 "$KF/fix_susfs_log_macros.py" . || exit 1
@@ -270,7 +275,7 @@ jobs:
             grep -q "define SUSFS_LOGE_RL(fmt, ...)" fs/susfs.c \
               || { echo "ERROR: SUSFS_LOGE_RL 空宏没补上，关掉日志后会编译失败"; exit 1; }
           else
-            echo "WARN: 缺 susfs_builtin_defaults.py，伪装默认值不会内建，仍需本地 susfsctl"
+            echo "WARN: 缺 susfs_builtin_defaults.py，内置默认值不会写进内核，仍需本地 susfsctl"
           fi
           echo "  -- 覆盖只用 SUSFS 逻辑的文件 --"
           SFS="${{ inputs.susfs_files }}"
@@ -1156,6 +1161,43 @@ jobs:
             sed -i '/^CONFIG_KSU_SUSFS_SPOOF_UNAME/d;/^# CONFIG_KSU_SUSFS_SPOOF_UNAME is not set/d' "$DFC"
             echo '# CONFIG_KSU_SUSFS_SPOOF_UNAME is not set' >> "$DFC"
             echo "  CONFIG_KSU_SUSFS_SPOOF_UNAME 关闭（uname 显示真实版本与真实构建时间）"
+            # /proc/config.gz 是 root 内核最直接的痕迹：
+            #   zgrep -i ksu   /proc/config.gz  -> CONFIG_KSU=y
+            #   zgrep -i susfs /proc/config.gz  -> CONFIG_KSU_SUSFS_* 一长串
+            # 只关 PROC 出口，不动 IKCONFIG 本体：
+            #   CONFIG_IKCONFIG=y       配置数据仍然编进内核
+            #   CONFIG_IKCONFIG_PROC=n  不创建 /proc/config.gz
+            # configs.c 里 ikconfig_init() 整段在 #ifdef CONFIG_IKCONFIG_PROC 里，
+            # 关掉只是少一次 proc_create，内核行为不变。
+            sed -i '/^CONFIG_IKCONFIG_PROC/d;/^# CONFIG_IKCONFIG_PROC is not set/d' "$DFC"
+            echo '# CONFIG_IKCONFIG_PROC is not set' >> "$DFC"
+            echo "  /proc/config.gz 关闭（IKCONFIG 本体保留，只砍 PROC 出口）"
+
+            # /sys/kernel/kheaders.tar.xz 是 0444，任何 app 都能解出来。
+            # CONFIG_IKHEADERS=y 的 dir_list 只有两处：
+            #     include/   arch/$SRCARCH/include/
+            # 所以 drivers/kernelsu/*.h 不会进去，但下面两样会：
+            #   include/generated/autoconf.h   <- 完整配置，CONFIG_KSU=y 明码
+            #   include/linux/susfs.h          <- 文件名本身就说明装了 SUSFS
+            # 也就是说只关 /proc/config.gz 是不够的，这里等价泄露一份。
+            #
+            # 处理办法不是关 IKHEADERS（原厂 defconfig 就是 =y，关掉反而与原厂不符），
+            # 而是让 gen_kheaders.sh 打包时把这两个文件排除掉：
+            # 包还在、大小正常，但里面没有能证明装过 KSU/SUSFS 的东西。
+            # 这是编译后动作，不影响任何编译产物。
+            if [ -f kernel/gen_kheaders.sh ]; then
+              sed -i 's|do find "\$f" -name "\*\.h";|do find "$f" -name "*.h" ! -name autoconf.h ! -name susfs.h;|g' \
+                kernel/gen_kheaders.sh
+              # 落点校验：两处 find 都要带上排除，少一处包里就还是带着配置
+              N=$(grep -c '! -name autoconf.h ! -name susfs.h' kernel/gen_kheaders.sh || true)
+              test "$N" = "2" \
+                || { echo "ERROR: gen_kheaders.sh 的排除只落到 $N 处（期望 2），tar 包会带着 autoconf.h 或 susfs.h" >&2; exit 1; }
+              if grep -qE 'do find "\$f" -name "\*\.h";' kernel/gen_kheaders.sh; then
+                echo "ERROR: gen_kheaders.sh 里还有没加排除的 find" >&2
+                exit 1
+              fi
+              echo "  kheaders 打包已排除 autoconf.h 与 susfs.h（两处 find 都已覆盖）"
+            fi
             echo "  defconfig 已追加 SUSFS 项"
           fi
           # MTD / block2mtd / mtdoops 那套 oops 落盘链路这次整块移除了。
@@ -1255,10 +1297,41 @@ jobs:
           # 低于它就说明脚本退回了按关键词过滤的老行为，那样 KernelSU: 前缀
           # 那批打印会全部漏网 —— 真机 dmesg 里剩下的 10 条就是这么来的。
           test "$D" -ge "600" || { echo "ERROR: 只降级了 $D 处（预期 600+），静音没生效"; exit 1; }
-          # SUSFS 那 131 条也必须已经变成空宏
+          # *_once 系列单独确认。它们不在 pr_info 的匹配范围里，
+          # 漏掉就会原样打印，其中 kpm.c 那条直接把 SukiSU 品牌名写进 dmesg。
+          for once in pr_info_once pr_warn_once pr_err_once pr_notice_once; do
+            L=$(grep -rn "\b${once}(" drivers/kernelsu --include=*.c 2>/dev/null | wc -l || true)
+            test "$L" = "0" \
+              || { echo "ERROR: drivers/kernelsu 里还有 $L 处在用 $once，会漏进 dmesg" >&2; \
+                   grep -rn "\b${once}(" drivers/kernelsu --include=*.c 2>/dev/null | head -5 >&2; exit 1; }
+          done
+          # fs/susfs.c 也在静音范围内了，确认它那两条裸 pr_info 已降级
           if [ -f fs/susfs.c ]; then
-            grep -q "define SUSFS_LOGI(fmt, ...)$" fs/susfs.c \
-              || echo "WARN: fs/susfs.c 里 SUSFS_LOGI 的空宏分支形态变了，确认 ENABLE_LOG 是否真的关掉"
+            grep -q 'pr_info("susfs: enable logging to kernel")' fs/susfs.c \
+              && { echo "ERROR: fs/susfs.c 的 susfs_enable_log 还在用 pr_info" >&2; exit 1; }
+            grep -q 'pr_debug("susfs: enable logging to kernel")' fs/susfs.c \
+              || { echo "ERROR: fs/susfs.c 的 susfs 打印没降级成 pr_debug" >&2; exit 1; }
+          fi
+          echo "  *_once 与 fs/susfs.c 的裸打印均已降级"
+          # SUSFS 的那批也必须已经变成空宏。
+          # 注意两点，否则会误报：
+          #   1) 空宏行尾可能带空格（上游是 "#define SUSFS_LOGI(fmt, ...) "，
+          #      ) 后面有一个尾随空格），所以不能用 ...)$ 死锚行尾
+          #   2) #ifdef 分支里也有同名宏，但那是真打印（含 pr_info）。
+          #      必须确认命中的是 #else 分支那一份
+          if [ -f fs/susfs.c ]; then
+            awk '/^#else/{seen_else=NR} \
+                 /^#define SUSFS_LOGI\(fmt, \.\.\.\)[[:space:]]*$/{ \
+                     if (seen_else) {empty=NR} else {live=NR} } \
+                 END {
+                     if (!empty) { print "ERROR: #else 分支里没有 SUSFS_LOGI 空宏"; exit 1 }
+                     if (live)  { print "ERROR: #ifdef 分支里的 SUSFS_LOGI 还在真打印"; exit 1 }
+                     print "  SUSFS_LOGI 已空宏（ENTER_LOG 关闭生效）"
+                 }' fs/susfs.c || exit 1
+            awk '/^#else/{seen_else=NR} \
+                 /^#define SUSFS_LOGE\(fmt, \.\.\.\)[[:space:]]*$/{ \
+                     if (seen_else) {empty=NR} } \
+                 END { if (!empty) { print "ERROR: #else 分支里没有 SUSFS_LOGE 空宏"; exit 1 } }' fs/susfs.c || exit 1
           fi
           # /proc/kallsyms 的符号隐藏：上游 s_show() 里那三条规则漏了
           # kernelsu_init / kernelsu_exit（不含 ksu_，也没有 susfs_/ksud 前缀）。
@@ -1278,9 +1351,28 @@ jobs:
             # 里没有 ksu 这个连续子串，只写 "ksu" 抓不到 kernelsu_init /
             # apply_kernelsu_rules / __initcall_*_kernelsu_init6，那五个符号
             # 会原样漏出，是真机上实际看到的那批。
-            for KW in ksu kernelsu susfs ksud; do
-              grep -q "strstr(iter->name, \"$KW\")" kernel/kallsyms.c \
-                || { echo "ERROR: kallsyms 缺子串规则 $KW"; exit 1; }
+            # 过滤改成了表驱动（ksu_hidden_syms[]），不再是 || 串联的
+            # strstr(iter->name, "xxx")，所以断言要按表来判断。
+            #
+            # 为什么扩到 38 条：KALLSYMS_ALL=y 会把所有非 static 符号都摊在
+            # /proc/kallsyms 里，而 KSU/SUSFS/KPM 有一批全局函数名字里根本不含
+            # ksu/kernelsu/susfs/ksud。拿 Nova 源码逐个提取全局符号核对过，
+            # 有 40 个不含这四个词，其中 38 个在原厂内核里出现 0 次（另两个
+            # find_symbol / main 属于 tools/check_symbol.c，是 userspace 工具，
+            # 不编进内核）。少隐藏任何一个，都等于在 kallsyms 上贴标签。
+            grep -q 'static const char \* const ksu_hidden_syms\[\]' kernel/kallsyms.c \
+              || { echo "ERROR: kallsyms 过滤表 ksu_hidden_syms[] 没落地" >&2; exit 1; }
+            TBL_N=$(awk '/ksu_hidden_syms\[\] = \{/,/\};/' kernel/kallsyms.c | grep -c '^[[:space:]]*"' || true)
+            test "$TBL_N" -ge 38 \
+              || { echo "ERROR: kallsyms 过滤表只有 $TBL_N 条（预期 38+），有一批符号会漏出" >&2; exit 1; }
+            echo "  kallsyms 过滤表条目: $TBL_N"
+            for KW in ksu kernelsu susfs ksud sukisu escape_to_root escape_with_root \
+                      track_throne nuke_ext4_sysfs do_kpm manager_or_root only_manager \
+                      only_root allowed_for_su always_allow handle_sepolicy \
+                      is_manager_apk add_try_umount setup_groups setup_mount_ns \
+                      setup_selinux getenforce setenforce is_init is_zygote is_adbd cache_sid; do
+              grep -q "\"$KW\"," kernel/kallsyms.c \
+                || { echo "ERROR: kallsyms 过滤表缺 $KW，这个符号会原样出现在 /proc/kallsyms" >&2; exit 1; }
             done
             # 无条件过滤必须在 s_show() 里 module_name 分支之前，否则模块符号照样漏。
             # 注意范围限定：kallsyms.c 别的函数里也有 module_name 出现，
@@ -1531,13 +1623,56 @@ jobs:
           echo "=== UTS_RELEASE 不会再带 + ==="
 
       - name: Build kernel
+        env:
+          # dmesg 第一行长这样：
+          #   Linux version 5.4.302-11509ce9-g62792d2b61f7
+          #     (LINUX_COMPILE_BY@LINUX_COMPILE_HOST) (LINUX_COMPILER) UTS_VERSION
+          # 这四个字段里，前两个和第四个由 scripts/mkcompile_h 从环境变量取：
+          #   KBUILD_BUILD_USER      没设 -> $(whoami)   GitHub 上是 runner
+          #   KBUILD_BUILD_HOST      没设 -> $(uname -n) GitHub 上是 fv-azXXXX-XXX
+          #   KBUILD_BUILD_TIMESTAMP 没设 -> 当前时间     2026-12-14
+          # 不设的话第一行直接把 GitHub Actions 的 runner 名写出来，
+          # 任何 app 读 dmesg | head -1 就知道这不是原厂内核。
+          #
+          # 这里设成原厂值。注意这不是改内核版本：
+          #   UTS_RELEASE 还是真实的 5.4.302-11509ce9-g62792d2b61f7（必须真实，
+          #   vendor 模块的 vermagic 要跟它 &same_magic() 对上）
+          #   这里只改 banner 里那三段纯显示文本
+          # UTS_VERSION 全内核只被 init/version.c:48 的 linux_banner 引用，
+          # 没有任何代码拿它做比较，所以改它不会影响任何判断，也不会卡开机。
+          KBUILD_BUILD_TIMESTAMP: "Thu Apr 25 09:57:23 UTC 2024"
+          KBUILD_BUILD_USER: "build"
+          KBUILD_BUILD_HOST: "build"
         run: |
           set -o pipefail
           cd kernel
           export PATH="$CLANG_BIN:$PATH"
           TARGET="Image"
+          # dmesg 第一行里 (clang version 22.0.0 ...) 那段是 LINUX_COMPILER，
+          # 由 scripts/mkcompile_h 用 $(CONFIG_CC_VERSION_TEXT) 拼出来，
+          # 而后者来自 init/Kconfig 的
+          #     config CC_VERSION_TEXT
+          #         string
+          #         default "$(CC_VERSION_TEXT)"
+          # Makefile:583 是 CC_VERSION_TEXT = $(shell $(CC) --version | head -n 1)。
+          # 它是 $(...) 递归展开赋值，环境变量压不过它，只有 make 命令行参数能压
+          # （命令行赋值优先于 Makefile 赋值）。所以这里用 make 变量覆盖。
+          #
+          # 默认 FAKE_CC_VERSION 为空 -> 不覆盖，显示真实的 clang 22。
+          # 要跟原厂一致时，把原厂 /proc/version 里 (…) 括号中间那段抄进来，
+          # 形如：
+          #   clang version 18.0.7 (https://android.googlesource.com/... 提交号)
+          # 只有 root 能读 dmesg，所以这一项优先级最低，不做也不影响无 root 检测。
+          # 用数组而不是普通变量：值里带空格（"clang version 18.0.7 (https://...)"），
+          # 不加引号会被 bash 按空格拆成好几个 make 参数，make 直接报 no rule。
+          EXTRA_CC=()
+          if [ -n "${{ inputs.fake_cc_version }}" ]; then
+            EXTRA_CC=("CC_VERSION_TEXT=${{ inputs.fake_cc_version }}")
+            echo "  编译器版本串将被覆盖为：${{ inputs.fake_cc_version }}"
+          fi
           mkv() {
             make -j"$(nproc)" O=out ARCH=arm64 \
+              "${EXTRA_CC[@]}" \
               CC="ccache clang" \
               CLANG_TRIPLE=aarch64-linux-gnu- \
               CROSS_COMPILE=aarch64-linux-gnu- \
@@ -1571,6 +1706,16 @@ jobs:
           # CONFIG_MODULE_FORCE_LOAD 必须是关闭状态。开着会让 vendor 那批
           # 符号 CRC 与本树不一致的模块被强行载入，init 阶段跳到错误偏移，
           # panic() 直接卡死开机第一屏（#145 实测）。
+          # /proc/config.gz 必须在最终 .config 里关掉，这是无 root 也能读的痕迹出口。
+          # proc_create("config.gz", S_IFREG | S_IRUGO, ...) 是 0444，
+          # 任何 app 都能 zgrep 出 CONFIG_KSU=y。
+          if grep -q "^CONFIG_IKCONFIG_PROC=y" out/.config; then
+            echo "ERROR: /proc/config.gz 还开着，zgrep KSU 就能确认是 root 内核" >&2
+            exit 1
+          fi
+          grep -q "^# CONFIG_IKCONFIG_PROC is not set" out/.config \
+            || { echo "ERROR: out/.config 里没有 IKCONFIG_PROC 的关闭项" >&2; exit 1; }
+          echo "  /proc/config.gz 已关闭（IKCONFIG 本体仍在）"
           if grep -q "^CONFIG_MODULE_FORCE_LOAD=y" out/.config; then
             echo "ERROR: CONFIG_MODULE_FORCE_LOAD 被打开了，会卡死开机第一屏" >&2
             exit 1
@@ -1828,14 +1973,23 @@ jobs:
           echo "=== 重打包（更新 kernel_size，搬移 ramdisk，注入 cmdline）==="
           OUT="artifacts/boot-${{ inputs.defconfig }}-${{ github.run_number }}.img"
           python3 pack_boot.py /tmp/boot_base.img "$K" "$OUT"
-          # cmdline 里必须有 force_feature=selinux_hide:0。
-          # 少了它，管理器里「隐藏 SELinux 修改」一打开，子进程切域时
-          # 被 selinux_setprocattr 那个 hook 伪造结果，真机表现就是
-          #   CANNOT LINK EXECUTABLE "bash": library "libandroid-support.so" not found
-          # 而关掉那个开关就恢复 —— 说明跟库和 SELinux 规则都没关系。
-          head -c 4096 "$OUT" | grep -q "force_feature=selinux_hide:0" \
-            || { echo "ERROR: cmdline 里没有 force_feature=selinux_hide:0"; exit 1; }
-          echo "  cmdline 校验通过：force_feature=selinux_hide:0"
+          # cmdline 里默认不许出现 force_feature=。
+          # /proc/cmdline 是 0444，任何 app 都能读。这条是 KSU 的 module_param_cb，
+          # 名字里带 selinux_hide，等于在 cmdline 上写着「这台机器装了 KSU 系的东西」。
+          # 原厂 boot.img 没有这串。
+          # 想要 selinux_hide 兜底时，把 pack_boot.py 的 INJECT_CMDLINE 填回去，
+          # 这里会跟着翻转成「必须有」。
+          if grep -qE "^INJECT_CMDLINE = ''" pack_boot.py; then
+            if head -c 4096 "$OUT" | grep -q "force_feature="; then
+              echo "ERROR: cmdline 里出现了 force_feature=，会把 KSU 暴露给任何 app" >&2
+              exit 1
+            fi
+            echo "  cmdline 校验通过：无 force_feature，/proc/cmdline 干净"
+          else
+            head -c 4096 "$OUT" | grep -q "force_feature=selinux_hide:0" \
+              || { echo "ERROR: 选了注入模式，但 cmdline 里没有 force_feature=selinux_hide:0" >&2; exit 1; }
+            echo "  cmdline 校验通过：已注入 force_feature=selinux_hide:0"
+          fi
           echo "=== 产物 ==="
           ls -lh artifacts/*.img
 
