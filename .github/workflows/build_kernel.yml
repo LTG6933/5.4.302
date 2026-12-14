@@ -344,36 +344,48 @@ jobs:
               if [ -f "$f" ]; then echo "    $f: $(grep -c susfs "$f") 处"; fi
             done
           fi
-      - name: Skip 5.10 backports (baseline step, disabled for bisection)
-        # #134 能开机，#158 不能，两者 kernel_size 差 67584 字节。
-        # #134 之后新加的最重的一项就是 apply_510_backports.py，它动三处：
-        #   security/selinux/hooks.c  在 check_nnp_nosuid() 里无条件插一段
-        #                             security_secid_to_secctx() 调用，那函数在
-        #                             每一次 execve 上都会走
-        #   include/linux/seccomp.h   给 struct seccomp 加 atomic_t filter_count，
-        #                             这个结构内嵌在 task_struct 里
-        #   kernel/module.c           撤掉 MODULE_INIT_IGNORE_* 两条 flag
+      - name: Apply seccomp filter_count only, keep SELinux untouched
+        # #159 把 apply_510_backports.py 整个停掉，编译在这里炸了：
         #
-        # 第三条现在已经不需要：module.c 里那两条 flag 早在 #150 就清掉了，
-        # 现在的树本来就没有它们。前两条则从未被独立验证过 —— #150 之后每一版
-        # 都带着它们，而每一版都卡第一屏。
+        #   ../drivers/kernelsu/policy/app_profile.c:113:34:
+        #   error: no member named 'filter_count' in 'struct seccomp'
         #
-        # 所以这一步先整个停掉，让树退回到 #134 那个形状，看能不能开机。
-        # 能开机就锁定在 hooks.c 或 seccomp.h 那两处；还卡屏就说明问题在别的地方。
+        # KSU 的 app_profile.c 会读 seccomp.filter_count，所以给 struct seccomp
+        # 补这个字段是硬依赖，拿不掉。
+        #
+        # 那份脚本原本做三件事，现在拆开看：
+        #   seccomp.h 加 atomic_t filter_count   ← 必需，KSU 编译依赖
+        #   module.c 撤 MODULE_INIT_IGNORE_*     ← 早就没意义，那两条 flag 在
+        #                                          #150 就清掉了，树里本来没有
+        #   selinux/hooks.c 插 ksu_sid 放行       ← 本轮唯一的嫌疑
+        #
+        # 第三件在 check_nnp_nosuid() 里无条件插一段 security_secid_to_secctx()
+        # 调用，它落在每一次 execve 上，而 execve 是 init 拉起全部服务的主干路径。
+        # #134 能开机，那版没有这段；#150 之后每一版都有它，每一版都卡第一屏。
+        #
+        # 所以本步只补 filter_count，hooks.c 一个字节都不动。
         run: |
           cd kernel
-          echo "  已停用 5.10 backports（本轮用于二分定位）"
-          for f in security/selinux/hooks.c include/linux/seccomp.h kernel/module.c; do
-            if grep -q 'ksu_sid' "$f" 2>/dev/null; then
-              echo "  WARN: $f 里还留着上一版的 ksu_sid 补丁" >&2
-            fi
-          done
-          if grep -q 'filter_count' include/linux/seccomp.h 2>/dev/null; then
-            echo "  WARN: seccomp.h 里还留着 filter_count 字段" >&2
+          KFS="${{ github.workspace }}/kernel_files"
+          if [ -f "$KFS/apply_seccomp_field.py" ]; then
+            /usr/bin/env python3 "$KFS/apply_seccomp_field.py" . || exit 1
+          else
+            echo "ERROR: 缺 apply_seccomp_field.py" >&2
+            exit 1
+          fi
+          echo "=== filter_count 确认 ==="
+          grep -q 'atomic_t filter_count;' include/linux/seccomp.h \
+            || { echo "ERROR: filter_count 没进 seccomp.h，app_profile.c 会编译失败" >&2; exit 1; }
+          grep -q '#include <linux/atomic.h>' include/linux/seccomp.h \
+            || { echo "ERROR: atomic.h 没引入" >&2; exit 1; }
+          # 只认实际代码形态，避免注释或字符串里出现同名字样时误报
+          if grep -q '^[[:space:]]*static u32 ksu_sid;' security/selinux/hooks.c 2>/dev/null; then
+            echo "ERROR: hooks.c 里还有 ksu_sid 那段插桩，本轮要求它干净" >&2
+            exit 1
           fi
           grep -q 'flags |= MODULE_INIT_IGNORE_MODVERSIONS' kernel/module.c \
-            && { echo "ERROR: module.c 里还有强制 flag，本版要求干净" >&2; exit 1; } || true
-          echo "  module.c 无强制 flag，selinux/seccomp 不做改动"
+            && { echo "ERROR: module.c 里还有强制 flag" >&2; exit 1; } || true
+          echo "  seccomp.filter_count 已补，hooks.c 无插桩，module.c 无强制 flag"
 
       - name: Integrate SukiSU-Nova (1/3 clone + swap)
         run: |
