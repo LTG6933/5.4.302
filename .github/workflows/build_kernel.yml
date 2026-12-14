@@ -1437,16 +1437,16 @@ jobs:
         # 两头都堵着的局面下唯一能走的路：
         #   带强制 flag + FORCE_LOAD=n  → 静默 -ENOEXEC，模块一个进不来（#147，能开机）
         #   撤掉强制 flag               → 模块真加载并跑 init，真机卡第一屏（#150）
-        # 本轮退回「全拒」：启动路径上一个 vendor 模块都不加载。
-        #   #147  51737088  白名单空                        能开机
-        #   #151  51870208  camera/hwid/apr_dlkm/leds-qti-flash  卡第一屏
-        #   #155  51870208  camera/leds-qti-flash                卡第一屏
-        # #151 与 #155 体积相同、名单不同，却都卡在有振动不重启的第一屏，
-        # 说明 hwid/apr_dlkm 不是元凶，问题在两次共有的 camera 或 leds-qti-flash。
-        # camera.ko 的 init 要拉起 VFE/IFE/CSID/CPAS/SMMU 整套子系统，硬件时序
-        # 很深，放在启动路径上跑就会卡死。先摘出去，开机后手动 insmod 逐个验。
-        # 本版与 #147 的区别是 __cfi_slowpath 的 stub 在，手动 insmod camera.ko
-        # 不会再卡在 Unknown symbol，而是能走进更深处暴露真实失败原因。
+        # 本轮改成黑名单：只拒 camera，其余模块全部放行。
+        #   #151  camera/hwid/apr_dlkm/leds-qti-flash 放行 → 卡第一屏
+        #   #155  camera/leds-qti-flash 放行               → 卡第一屏
+        #   #156  全部拒绝                                 → 卡第一屏，黑屏
+        # 全拒会连显示、触摸、电源那几个模块一起拦掉，系统没有画面，所以黑屏。
+        # 启动路径上必须保留 vendor 模块，「全拒能开机」这个假设是错的。
+        # 放行 camera 则会让它的 init 在开机瞬间跑，那时 VFE/IFE/CSID/CPAS/SMMU
+        # 的供电与总线状态还没到位，init 停住整机黑掉。
+        # 所以只在中间切一刀：拒 camera，其余全放，系统正常启动；相机开机后手动
+        # insmod，配合 __cfi_slowpath 的 stub 能走完校验并暴露真实结果。
         run: |
           cd kernel
           KF3="${{ github.workspace }}/kernel_files"
@@ -1458,23 +1458,23 @@ jobs:
           fi
           echo "=== 白名单确认 ==="
           grep -n -A4 'KSU_MODULE_WHITELIST' kernel/module.c | head -8
-          # 本轮是「全拒」形态：启动路径上一个模块都不加载，退回 #147 的稳定路径。
-          # 依据：#151 与 #155 体积相同、白名单不同，但都卡在有振动不重启的第一屏，
-          # 说明 hwid/apr_dlkm 不是元凶，问题在两次共有的 camera 或 leds-qti-flash。
-          # 先把它们从启动路径摘出去，开机后再手动 insmod 逐个验。
+          # 本轮是「黑名单」形态：只拒 camera，其余模块全部放行。
+          # 实测三组结果：
+          #   #151 camera/hwid/apr_dlkm/leds-qti-flash 放行 → 卡第一屏
+          #   #155 camera/leds-qti-flash 放行               → 卡第一屏
+          #   #156 全部拒绝                                 → 卡第一屏，黑屏
+          # 第三种说明启动路径上必须有 vendor 模块（显示、触摸、电源都在里面），
+          # 全拒就等于没有画面。前两种说明放行 camera 会让它的 init 在开机瞬间
+          # 执行，那时 VFE/IFE/CSID/CPAS/SMMU 的状态还没到位，init 停住整机黑掉。
           grep -q 'KSU_MODULE_WHITELIST' kernel/module.c \
-            || { echo "ERROR: 白名单补丁没落地" >&2; exit 1; }
-          if grep -q 'strcmp(info->name, "camera")' kernel/module.c; then
-            echo "ERROR: camera 还在放行名单里，它的 init 会卡死启动路径" >&2
-            exit 1
-          fi
+            || { echo "ERROR: 模块补丁没落地" >&2; exit 1; }
+          grep -q 'if (info->name && !strcmp(info->name, "camera"))' kernel/module.c \
+            || { echo "ERROR: 没有切成黑名单形态，camera 会进启动路径" >&2; exit 1; }
           if grep -q 'strcmp(info->name, "leds-qti-flash")' kernel/module.c; then
-            echo "ERROR: leds-qti-flash 还在放行名单里" >&2
+            echo "ERROR: leds-qti-flash 还在拒绝名单里，camera 手动加载时会缺符号" >&2
             exit 1
           fi
-          grep -q '^	if (info->name)$' kernel/module.c \
-            || { echo "ERROR: 白名单不是全拒形态（缺 if (info->name)）" >&2; exit 1; }
-          echo "  全拒形态：启动路径不加载任何 vendor 模块，开机后手动 insmod"
+          echo "  黑名单形态：只拦 camera，其余模块照常加载，开机后再手动 insmod camera"
 
       - name: Drop the + suffix from UTS_RELEASE
         # scripts/setlocalversion 末尾有一段：工作树只要有未提交改动，就在
