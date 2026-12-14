@@ -242,17 +242,12 @@ jobs:
               fi
             done
             echo "  sus_path_loop / sus_map 清单为空（不预置路径）"
-            # 两条误加的必须不在。/proc/mounts 是 procfs 伪文件，SUSFS 另有
-            # sus_mount / mount_hide 专门处理它，挂在 sus_path_loop 上会做循环
-            # 挂载，读 /proc/mounts 的程序拿到的内容变形，bash 启动靠它建路径
-            # 判断，MT 终端会断在这一步。
-            # /data/media/0/Android/data/bin.mt.plus 在原 boot 下是空目录，
-            # MT 的真实 shell 在 /data/data/bin.mt.plus 下，跟这条无关。
+            # /proc/mounts 不能进 sus_path_loop。它是 procfs 伪文件，
+            # SUSFS 另有 sus_mount / mount_hide 专门处理它，挂在 sus_path_loop
+            # 上会做循环挂载，读 /proc/mounts 的程序拿到的内容变形，
+            # bash 启动靠它建路径判断，会直接断在这一步。
             if grep -q '^[[:space:]]*"/proc/mounts",' fs/susfs.c; then
               echo "ERROR: /proc/mounts 仍在 sus_path_loop 里" >&2; exit 1
-            fi
-            if grep -q '^[[:space:]]*"/data/media/0/Android/data/bin.mt.plus",' fs/susfs.c; then
-              echo "ERROR: /data/media/0/Android/data/bin.mt.plus 仍在 sus_path_loop 里" >&2; exit 1
             fi
             # 清单已清空：两个数组仍是空形态，八条旧路径不许残留。
             # 这一处与前面那段（约 230 行）判据相同，两处都必须过，
@@ -706,8 +701,8 @@ jobs:
             echo "  selinux_hide setxattr 放行已就位（$A2 < $B2）"
             # access 这处原本对任何来源都按 backup_sepolicy 算 allowed，答出来的结果
             # 与运行时策略不一致。普通 app 用它判断「我能不能 exec 某文件」就会踩空：
-            # 以为能，实际被拒，报 error=13。典型现场是 MT 的 bash 在私有目录里、
-            # 带 category，以 app 身份跑是 granted，提权到 su 域之后内核会拒。
+            # 以为能，实际被拒，报 error=13。典型现场是 app 私有目录里带 category
+            # 的可执行文件：以 app 身份跑是 granted，提权到 su 域之后内核会拒。
             # 所以只对 KSU 自己的域伪造，其余交回原始实现拿真实答案。
             python3 "$KF/fix_selinux_hide_access_scope.py" . || exit 1
             grep -q "KSU_SELINUX_HIDE_ACCESS_SCOPE" drivers/kernelsu/feature/selinux_hide.c \
@@ -761,26 +756,26 @@ jobs:
             grep -q 'ksu_allow(db, "untrusted_app", "shell_exec", "file", "execute");' drivers/kernelsu/selinux/rules.c \
               && grep -q 'ksu_allow(db, "untrusted_app", "shell_exec", "file", "entrypoint");' drivers/kernelsu/selinux/rules.c \
               || { echo "ERROR: shell_exec 的 execute/entrypoint 没插进去，SukiSU 会报 Unable to create a shell"; exit 1; }
-            # untrusted_app_27 也要给 shell_exec：MT 管理器 targetSdk=28 落在
+            # untrusted_app_27 也要给 shell_exec：targetSdk=28 以上的 App 落在
             # u:r:untrusted_app_27，执行 /system/bin/sh 时报 error=13 Permission denied。
             grep -q 'ksu_allow(db, "untrusted_app_27", "shell_exec", "file", "execute");' drivers/kernelsu/selinux/rules.c \
               && grep -q 'ksu_allow(db, "untrusted_app_27", "shell_exec", "file", "entrypoint");' drivers/kernelsu/selinux/rules.c \
-              || { echo "ERROR: untrusted_app_27 的 shell_exec 规则没插进去，MT 终端会 error=13"; exit 1; }
-            grep -q 'ksu_allow(db, "untrusted_app", "app_data_file", "file", "execute");' drivers/kernelsu/selinux/rules.c \
-              && grep -q 'ksu_allow(db, "untrusted_app_27", "app_data_file", "file", "execute");' drivers/kernelsu/selinux/rules.c \
-              || { echo "ERROR: app_data_file 的 execute 规则没插进去"; exit 1; }
-            echo "  shell_exec / app_data_file 四个域组合校验通过"
-            # MT 管理器终端模拟器把 shell 解压在自己私有数据目录，类型 app_data_file。
-            # 真机逐条验证过：apk_data_file 和 shell_exec 两组都无效，只有这条能修好它。
-            grep -q 'ksu_allow(db, "untrusted_app_27", "app_data_file", "file", "execute");' drivers/kernelsu/selinux/rules.c \
-              && grep -q 'ksu_allow(db, "untrusted_app_27", "app_data_file", "file", "entrypoint");' drivers/kernelsu/selinux/rules.c \
-              || { echo "ERROR: app_data_file 的 execute/entrypoint 没插进去，MT 终端会报 exec Permission denied"; exit 1; }
+              || { echo "ERROR: untrusted_app_27 的 shell_exec 规则没插进去，targetSdk 28 以上的 App 起 shell 会 error=13"; exit 1; }
+            # app 私有目录（app_data_file）的执行权这一版不给，保持上游行为。
+            # 反向断言：确认这条规则确实没被插进去。
+            if grep -q '"app_data_file", "file", "execute"' drivers/kernelsu/selinux/rules.c; then
+              echo "ERROR: rules.c 里出现了 app_data_file 的 execute 规则，这一版不该有" >&2
+              exit 1
+            fi
+            echo "  shell_exec / apk_data_file 两组校验通过，app_data_file 未开口子"
             grep -q "KSU_APKDATA_ENTRYPOINT" drivers/kernelsu/selinux/rules.c \
               || { echo "ERROR: entrypoint 规则的注释标记没插进去"; exit 1; }
             grep -q "KSU_SHELL_EXEC_ENTRYPOINT" drivers/kernelsu/selinux/rules.c \
               || { echo "ERROR: KSU_SHELL_EXEC_ENTRYPOINT 标记缺失"; exit 1; }
-            grep -q "KSU_APPDATA_EXECUTE" drivers/kernelsu/selinux/rules.c \
-              || { echo "ERROR: KSU_APPDATA_EXECUTE 标记缺失"; exit 1; }
+            if grep -q "KSU_APPDATA_EXECUTE" drivers/kernelsu/selinux/rules.c; then
+              echo "ERROR: rules.c 里还有 KSU_APPDATA_EXECUTE 标记，那是 MT 专用的，这一版已移除" >&2
+              exit 1
+            fi
             A4=$(grep -n "KSU_APPDOMAIN_SELF_TRANSITION" drivers/kernelsu/selinux/rules.c | cut -d: -f1)
             B4=$(grep -n "allow all!" drivers/kernelsu/selinux/rules.c | head -1 | cut -d: -f1)
             if [ -z "$A4" ] || [ -z "$B4" ] || [ "$A4" -ge "$B4" ]; then
@@ -932,7 +927,7 @@ jobs:
           echo "  Nova 文件数: $(find drivers/kernelsu -name '*.c' -o -name '*.h' | wc -l)"
           echo "  Nova SUSFS 开关数: $(grep -c '^config KSU_SUSFS' drivers/kernelsu/Kconfig)"
           grep -m1 "VERSION_BASE" drivers/kernelsu/Makefile || true
-      - name: SUSFS Kconfig, defconfig, MTD and mtdoops
+      - name: SUSFS Kconfig and defconfig
         run: |
           set -e
           cd kernel
@@ -1076,10 +1071,15 @@ jobs:
                 # CONFIG_KSU_SUSFS_ENABLE_LOG 一关，fs/susfs.c 里那 131 条
                 # SUSFS_LOGI / SUSFS_LOGE 全部展开成空宏，一行都不进内核。
                 # HIDE_KSU_SUSFS_SYMBOLS 是 SUSFS 功能项：实现就在
-                # kernel/kallsyms.c 的 s_show() 里，开了之后 ksu_ / susfs_ / ksud
-                # 前缀的符号不会出现在 /proc/kallsyms。
                 OPTS="$OPTS CONFIG_KSU_SUSFS=y CONFIG_KSU_SUSFS_INLINE_HOOK=y"
                 OPTS="$OPTS CONFIG_KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS=y CONFIG_KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG=y"
+                # /proc/config.gz 会把这个 .config 整个摊开给任何进程读，
+                # zgrep CONFIG_KSU 就能确认内核被改过，SUSFS 做的隐藏全部作废。
+                # 原始 odin defconfig 里这两项本来就是 =y（实测真机 config.gz
+                # 7048 行可读），所以必须在 defconfig 里显式关掉。
+                sed -i '/^CONFIG_IKCONFIG/d;/^# CONFIG_IKCONFIG is not set/d' "$DFC"
+                echo '# CONFIG_IKCONFIG is not set' >> "$DFC"
+                echo '# CONFIG_IKCONFIG_PROC is not set' >> "$DFC"
                 case "$SPROF" in
                   none)
                     # 只编 susfs.c 本体，所有钩子（SUS_PATH 等）全关。
@@ -1147,100 +1147,12 @@ jobs:
             fi
             echo "  defconfig 已追加 SUSFS 项"
           fi
-          # 恢复厂商原本的 oops 分区日志链路（与 KSU/SUSFS 无关，任何情况都开）。
-          # 证据：cmdline 里本来就有
-          #   block2mtd.block2mtd=/dev/block/sda15,2097152
-          #   mtdoops.mtddev=0 mtdoops.record_size=2097152
-          #   printk.always_kmsg_dump=1
-          # 分区表里也有 oops -> /dev/block/sda15；
-          # 但 defconfig 写着 "# CONFIG_MTD is not set"，整个 MTD 子系统关着，
-          # 所以上面四个参数一直是空转，panic 日志无处可写（pstore 才是空的）。
-          # 打开后：panic/oops 日志写进 sda15，重启后能读回来——
-          # 这是这台机器唯一能跨重启保存崩溃栈的通道。
-          DFC2="arch/arm64/configs/${{ inputs.defconfig }}"
-          if [ -f "$DFC2" ]; then
-            sed -i '/^CONFIG_MTD=/d;/^CONFIG_MTD_BLOCK2MTD=/d;/^CONFIG_MTD_OOPS=/d;/^# CONFIG_MTD is not set/d' "$DFC2"
-            printf 'CONFIG_MTD=y\nCONFIG_MTD_BLOCK2MTD=y\nCONFIG_MTD_OOPS=y\n' >> "$DFC2"
-            echo "  已开启 MTD + block2mtd + mtdoops（oops 分区 /dev/sda15 日志链路）"
-            grep -nE '^CONFIG_MTD|^CONFIG_MTD_BLOCK2MTD|^CONFIG_MTD_OOPS' "$DFC2"
-          fi
-          # mtdoops 硬编码只接受 8MiB 以内的 MTD：
-          #   #define MTDOOPS_MAX_MTD_SIZE (8 * 1024 * 1024)
-          # 而 block2mtd 的 size 直接取整个块设备
-          #   dev->mtd.size = dev->blkdev->bd_inode->i_size & PAGE_MASK
-          # odin 的 oops 分区（/dev/block/sda15）是 16MiB，于是开机就报
-          #   mtdoops: mtd0 is too large (limit is 8 MiB)
-          # 直接绑定失败、一条日志都不写。把上限抬到 16MiB，让整块分区可用。
-          if [ -f drivers/mtd/mtdoops.c ]; then
-            sed -i 's|#define MTDOOPS_MAX_MTD_SIZE (8 \* 1024 \* 1024)|#define MTDOOPS_MAX_MTD_SIZE (16 * 1024 * 1024)|' drivers/mtd/mtdoops.c
-            echo "  mtdoops 大小上限:"
-            grep -n "define MTDOOPS_MAX_MTD_SIZE" drivers/mtd/mtdoops.c
-          fi
-          # block2mtd 不实现 _panic_write，而 mtd_panic_write() 第一关就是
-          #   if (!mtd->_panic_write) return -EOPNOTSUPP;
-          # 于是 panic 时 mtdoops 一字节都写不进 mtd0（正常写路径只
-          # set_page_dirty()，靠 writeback 落盘，panic 时 writeback 已停）。
-          # 补一个用 submit_bio_wait() 的同步实现，绕开 writeback 落盘。
-          if [ -f "$KF/fix_block2mtd_panic.py" ]; then
-            python3 "$KF/fix_block2mtd_panic.py" drivers/mtd/devices/block2mtd.c || exit 1
-            grep -n "_panic_write" drivers/mtd/devices/block2mtd.c | head -3
-          else
-            echo "ERROR: fix_block2mtd_panic.py 不在 kernel_files/"
-            exit 1
-          fi
-          # mtdoops 的 dump_oops 是 module_param，bootloader 在 cmdline 末尾固定传
-          # mtdoops.dump_oops=0，而 boot.img 的 cmdline 被 prepare_cmdline 插在其前，
-          # 同一参数后者覆盖前者——所以 oops 这一整类 dump 永远被关掉。
-          # 实测：sda15 里只有历史的 WARN，SUSFS 崩了多次全无记录。
-          # 直接在源码里放开，不再依赖 cmdline。
-          if [ -f "$KF/fix_mtdoops_force_oops.py" ]; then
-            python3 "$KF/fix_mtdoops_force_oops.py" drivers/mtd/mtdoops.c || exit 1
-            if grep -q "KMSG_DUMP_OOPS && !dump_oops" drivers/mtd/mtdoops.c; then
-              echo "ERROR: mtdoops 的 dump_oops 拦截仍然存在"
-              exit 1
-            fi
-            echo "  已确认 mtdoops 无条件记录 oops"
-          else
-            echo "ERROR: fix_mtdoops_force_oops.py 不在 kernel_files/"
-            echo "       缺这个文件，oops 会被 bootloader 的 dump_oops=0 永久关闭，"
-            echo "       崩溃日志一条都抓不到。"
-            exit 1
-          fi
-
-          # === 让进程态 oops 不升级成 panic ===
-          # 编译期 CONFIG_PANIC_ON_OOPS=not set，值是 0。但 Android 的 init 会往
-          #   /proc/sys/kernel/panic_on_oops 写 1（用户那台正常运行的 5.15 实测就是 1）
-          # 于是 SUSFS 的空指针解引用被升级成 panic，而 panic() 第 26 行就
-          #   local_irq_disable();  第 92 行 smp_send_stop();
-          # kmsg_dump 在整个关中断的上下文里执行，UFS 的完成中断永远不来，
-          # 什么日志都留不下。
-          #
-          # 早先的做法是把 sysctl mode 改成 0444 挡 init 的写入。问题是 init 的
-          # write 会拿到 EACCES，它之后是记一行错继续还是卡住重启，没法验证——
-          # 因为验证要靠日志，而日志本身就是坏的。
-          #
-          # 改成动 die() 收尾那处判断：init 照常写 1，sysctl 行为完全正常，
-          # 只是内核在进程态 oops 时不 panic，走 make_task_dead(SIGSEGV)，
-          # 日志经 schedule_work 落盘。in_interrupt 那条 panic 保持原样。
-          if [ -f "$KF/fix_arm64_die_no_panic.py" ]; then
-            python3 "$KF/fix_arm64_die_no_panic.py" arch/arm64/kernel/traps.c || exit 1
-            if grep -q "if (panic_on_oops)" arch/arm64/kernel/traps.c; then
-              echo "ERROR: die() 里 panic_on_oops 判断仍然存在"
-              exit 1
-            fi
-            grep -n -B2 -A2 "Fatal exception in interrupt" arch/arm64/kernel/traps.c
-          else
-            echo "ERROR: fix_arm64_die_no_panic.py 不在 kernel_files/"
-            echo "       缺这个文件，oops 会被升级成 panic，崩溃日志留不下。"
-            exit 1
-          fi
-
-          # 注意：不要把 MTD_DEFAULT_TIMEOUT 改小。
-          # block2mtd 的 add_device 里是
-          #   for (i = 0; IS_ERR(bdev) && i <= timeout; i++) { if (i) msleep(1000); ... }
-          # 而实测 mtdoops attach 在 3.163664 秒，说明 UFS 要 3 秒才 probe 完。
-          # timeout 降到 1 会让 block2mtd 直接放弃、mtd0 不存在、mtdoops 挂不上，
-          # 连 oops 那条已经验证过能落盘的通道都会一起失效。这里保持上游的 3 不动。
+          # MTD / block2mtd / mtdoops 那套 oops 落盘链路这次整块移除了。
+          # 它配套的三个补丁会改 arch/arm64/kernel/traps.c 的 die()，
+          # 去掉 panic_on_oops 判断 —— 那是为了让进程态 oops 不 panic 好抓日志。
+          # 副作用是早期启动一旦 oops，内核不 panic 也不重启，停在第一屏。
+          # 现在优先要能开机，这一整块连同 seccomp 字段、kallsyms 符号过滤
+          # 一起拿掉了，只留 SUSFS / SukiSU / 固定 uname / 去日志。
 
       - name: Apply defconfig and verify
         if: false
@@ -1283,7 +1195,7 @@ jobs:
             grep -q "^$k=y" out/.config || { echo "missing $k"; exit 1; }
           done
           # 注意：本步骤整块带 if: false，属于废弃分支，实际不执行。
-          # defconfig 的真实处理在 "SUSFS Kconfig, defconfig, MTD and mtdoops"，
+          # defconfig 的真实处理在 "SUSFS Kconfig and defconfig"，
           # out/.config 要到 Build kernel 里的 mkv 才生成。
           # CONFIG_MODULE_FORCE_LOAD / CONFIG_MODVERSIONS 的校验放在
           # Build kernel 的 defconfig 分支之后，那里才是 .config 真实存在的位置。
@@ -1369,7 +1281,13 @@ jobs:
               || { echo "ERROR: s_show=$S 过滤=$A module_name=$B，位置关系不对"; exit 1; }
             echo "  /proc/kallsyms 符号隐藏已补齐（s_show 开头无条件过滤，子串匹配 ksu/susfs/ksud）"
           else
-            echo "WARN: 缺 fix_kallsyms_hide.py，kernelsu_init 仍会出现在 /proc/kallsyms"
+            # CONFIG_KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS=y 只是在 fs/susfs.c 里
+            # 把这个名字报告给 userspace，真正的隐藏要在 kallsyms 层做。
+            # 这个脚本不在，那个开关就是个假开关：管理器显示已开启，
+            # /proc/kallsyms 里照样能搜到 susfs_ / ksu_ 符号。
+            echo "ERROR: 缺 kernel_files/fix_kallsyms_hide.py" >&2
+            echo "       SUSFS 的 HIDE_KSU_SUSFS_SYMBOLS 需要它做实际隐藏，缺了功能是假的" >&2
+            exit 1
           fi
           echo "  ksu/susfs 日志静音完成，剩余带关键词打印 0 处"
 
@@ -1388,23 +1306,36 @@ jobs:
         # 模块直接拒绝初始化，驱动起不来，就是卡第一屏。
         #
         # 现在三个出口分开处理：
-        #     uname() 系统调用      SUSFS 的 my_uname hook 负责（改的是 sys_newuname）
-        #     /proc/version         fs/proc/version.c 里两个实参换成字面量
-        #     /proc/sys/kernel/*    保持真实值
+        #     uname() 系统调用          SUSFS 的 my_uname hook（改 sys_newuname）
+        #     /proc/version             fs/proc/version.c 两个实参换字面量
+        #     /proc/sys/kernel/osrelease 读路径覆盖（proc_do_uts_string 那次 memcpy 之后）
+        #     /proc/sys/kernel/version   同上
+        #     dmesg 第一行               init/version.c 的 linux_banner 字符串换成字面量
         #
-        # 为什么不改 /proc/sys/kernel/osrelease：
+        # 五个出口全部对齐到同一个值，任何两个互相比对都看不出差异。
+        #
+        # /proc/sys/kernel/osrelease 为什么不能改 .data：
         #   utsname_sysctl.c 的 get_uts() 是这样做地址换算的 ——
         #     which = (which - (char *)&init_uts_ns) + (char *)uts_ns;
         #   它把 .data 相对 &init_uts_ns 的偏移量加到当前 namespace 上。
         #   .data 一旦指向别的数组，偏移就没意义，算出的地址落在
         #   无关内存里，紧接着 memcpy(tmp_data, get_uts(table), 65)
-        #   就是越界读，开机路径直接崩。所以那两个 .data 必须原样不动。
+        #   就是越界读，开机路径直接崩。
+        #   所以那两个 .data 原样不动，改的是 proc_do_uts_string() 里
+        #   memcpy 之后、proc_dostring 之前那一段：只覆盖读出来的副本，
+        #   get_uts() 照常调用，地址换算不受影响。写路径完全放过。
         #
         # UTS_RELEASE / UTS_VERSION 两个宏原样保留，kernel/module.c 的
         # same_magic() 要用 UTS_RELEASE 比 vendor vermagic。
         #
-        # linux_banner 也不动：编译期拼进 .rodata，dmesg 第一行仍是真实版本，
-        # 排查时能分辨编的是哪一版。
+        # linux_banner 这次改成固定值。它和 vermagic 不是一回事：
+        #   linux_banner 是 init/version.c 里拼的字符串常量
+        #   VERMAGIC_STRING 是 include/linux/vermagic.h 里用 UTS_RELEASE 宏拼的
+        # 只换 banner 的字符串，宏不动，vermagic 仍是真实的
+        # 5.4.302-11509ce9-g62792d2b61f7，vendor 模块不受影响。
+        #
+        # 代价是 dmesg 第一行不再显示真实版本。要分辨编的是哪一版，
+        # 看 Image 的字节数或构建号就行，不影响使用。
         run: |
           set -e
           cd kernel
@@ -1443,9 +1374,19 @@ jobs:
             grep -q '\.data\s*=\s*init_uts_ns\.name\.version' kernel/utsname_sysctl.c \
               || { echo "ERROR: utsname_sysctl.c 的 version .data 被改了，get_uts 会算错地址越界读" >&2; exit 1; }
           fi
+          # 4) linux_banner 也必须换掉。dmesg 第一行就是它，留着真实版本的话，
+          #    uname 显示 5.4.233 而 dmesg 显示 5.4.302，两个值一对就露了。
+          grep -q 'KSU_FIXED_BANNER' init/version.c \
+            || { echo "ERROR: linux_banner 没换成固定值，dmesg 第一行会和 uname 对不上" >&2; exit 1; }
+          if grep -qE '"Linux version "\s*UTS_RELEASE' init/version.c; then
+            echo "ERROR: linux_banner 里仍是 UTS_RELEASE，dmesg 会显示真实版本" >&2
+            exit 1
+          fi
           echo "  /proc/version 固定为 5.4.233-qgki-gef02e3e868c2"
+          echo "  /proc/sys/kernel/osrelease 与 version 读路径已伪装"
+          echo "  dmesg 第一行已固定，与 uname 一致"
           echo "  init_uts_ns 未改动，vendor 模块在 init 里读到的仍是真实版本"
-          echo "  dmesg 的 linux_banner 仍显示真实版本（刻意保留）"
+          echo "  UTS_RELEASE 宏未动，vermagic 仍是 5.4.302-11509ce9-g62792d2b61f7"
 
       - name: ccache restore
         uses: actions/cache/restore@v4
@@ -1532,7 +1473,7 @@ jobs:
 
       - name: Drop the + suffix from UTS_RELEASE
         # scripts/setlocalversion 末尾有一段：工作树只要有未提交改动，就在
-        # UTS_RELEASE 后面追加一个 "+"。我们在编译前改了 susfs.c、kallsyms.c、
+        # UTS_RELEASE 后面追加一个 "+"。我们在编译前改了 susfs.c、
         # defconfig 等等，工作树必然是脏的，所以内核版本会变成
         #   5.4.233-qgki-gef02e3e868c2+
         # 而 vendor 的 camera.ko 的 vermagic 是
@@ -1639,6 +1580,19 @@ jobs:
           #
           # 关 CFI 之后 struct module 是 888 字节，靠 pin_module_layout_crc.py
           # 把 CRC 钉在 0x1b5583b8，vendor 模块的 module_layout 那一项照样对得上。
+          # /proc/config.gz 必须不存在。它是唯一能把整个 .config 摊给
+          # 任何 App 读的入口，zgrep CONFIG_KSU 一查就知道内核被改过。
+          # defconfig 里关了不等于 out/.config 里关了，这里查实际产物。
+          if grep -q "^CONFIG_IKCONFIG=y" out/.config; then
+            echo "ERROR: CONFIG_IKCONFIG 还是开着的，/proc/config.gz 会暴露全部配置" >&2
+            exit 1
+          fi
+          if grep -q "^CONFIG_IKCONFIG_PROC=y" out/.config; then
+            echo "ERROR: CONFIG_IKCONFIG_PROC 还是开着的，/proc/config.gz 可读" >&2
+            exit 1
+          fi
+          echo "  /proc/config.gz 已关闭（IKCONFIG / IKCONFIG_PROC 都不在）"
+
           if grep -q "^CONFIG_CFI_CLANG=y" out/.config; then
             echo "ERROR: CONFIG_CFI_CLANG 被打开了，会卡第一屏" >&2
             exit 1
@@ -1874,7 +1828,7 @@ jobs:
           OUT="artifacts/boot-${{ inputs.defconfig }}-${{ github.run_number }}.img"
           python3 pack_boot.py /tmp/boot_base.img "$K" "$OUT"
           # cmdline 里必须有 force_feature=selinux_hide:0。
-          # 少了它，管理器里「隐藏 SELinux 修改」一打开，MT 终端子进程切域时
+          # 少了它，管理器里「隐藏 SELinux 修改」一打开，子进程切域时
           # 被 selinux_setprocattr 那个 hook 伪造结果，真机表现就是
           #   CANNOT LINK EXECUTABLE "bash": library "libandroid-support.so" not found
           # 而关掉那个开关就恢复 —— 说明跟库和 SELinux 规则都没关系。
