@@ -86,17 +86,82 @@ MARK = 'KSU_KALLSYMS_HIDE_UNCOND'
 ANCHOR = ('\tif (!iter->name[0])\n'
           '\t\treturn 0;\n')
 
+# 过滤用的子串表。
+#
+# 前四条是原来的，覆盖 ksu_ / kernelsu / susfs_ / ksud 前缀与中缀。
+# 后面那些是补的：KALLSYMS_ALL=y 会把所有非 static 符号都摊在
+# /proc/kallsyms 里，而 KSU/SUSFS/KPM 有一批全局函数名字里不含那四个词。
+# 这些名字在原厂内核里根本不存在，留着就等于在 kallsyms 上贴标签。
+KWORDS = (
+    # 原有
+    'ksu', 'kernelsu', 'susfs', 'ksud',
+    # SukiSU 品牌名：sukisu_compact_find_symbol / sukisu_super_access /
+    # sukisu_super_container_of / sukisu_super_find_struct
+    'sukisu',
+    # 提权路径：escape_to_root_for_init / escape_to_root_for_adb_root /
+    # escape_with_root_profile
+    'escape_to_root', 'escape_with_root',
+    # KSud 运行时钩子：nuke_ext4_sysfs / on_boot_completed /
+    # on_module_mounted / on_post_fs_data
+    'nuke_ext4_sysfs', 'on_boot_completed', 'on_module_mounted', 'on_post_fs_data',
+    # supercall/perm.c 的权限判定：manager_or_root / only_manager /
+    # only_root / allowed_for_su / always_allow
+    'manager_or_root', 'only_manager', 'only_root',
+    'allowed_for_su', 'always_allow',
+    # sepolicy 补丁入口
+    'handle_sepolicy',
+    # 管理器识别
+    'is_manager_apk', 'get_pkg_from_apk_dir_path',
+    # 卸载路径
+    'add_try_umount',
+    # selinux/selinux.h 里那几个判定与开关。
+    # 这几个名字在原厂内核源码里出现 0 次（整个 t4 树 grep 过），
+    # 但 getenforce / setenforce 跟 Android 用户态那两个工具同名，
+    # 放在 kallsyms 里格外显眼。
+    'cache_sid', 'is_adbd', 'is_init', 'is_zygote',
+    'getenforce', 'setenforce',
+    # manager/throne_tracker.h。注意它有两个分支：
+    #   #ifdef CONFIG_KSU_DISABLE_MANAGER -> 空 static inline，不产生符号
+    #   #else                              -> 全局声明，实现在 throne_tracker.c
+    # 本项目没开 DISABLE_MANAGER，所以走 #else，是真实现，会进 kallsyms。
+    'track_throne',
+    # cred / 命名空间 / selinux 初始化
+    'setup_groups', 'setup_mount_ns', 'setup_selinux',
+    # KPM 内核模块加载器
+    'do_kpm', 'find_symtab', 'find_section', 'phys_from_virt',
+    'scan_call_to', 'open_elf', 'close_elf', 'find_kernel_symbol_exact',
+)
+
+# 生成表驱动的过滤代码。用表而不是一长串 || 是为了以后再加关键词只改上面。
+# 遍历 30 来个 strstr 对 s_show 的性能影响：kallsyms 约有十万条符号，
+# 一次完整读取多几十毫秒，而 /proc/kallsyms 本来就要 root 才读得到内容。
+_KW_C = ''.join('\t\t\t"%s",\n' % k for k in KWORDS)
+
 INJECT = (ANCHOR +
           '\t/* %s\n'
-          '\t * 无条件过滤 KSU / SUSFS 符号，不依赖任何 CONFIG。\n'
+          '\t * 无条件过滤 KSU / SUSFS / KPM 符号，不依赖任何 CONFIG。\n'
           '\t * 上游那段在 #else 里，config 没进 .config 就整块不编译；\n'
           '\t * 而且它只在 module_name 为空时生效，模块符号会绕过。\n'
           '\t * 放这里，所有分支都先经过。子串匹配，is_ksud_exists 也拦得住。\n'
+          '\t *\n'
+          '\t * 表驱动而不是 || 串联：KALLSYMS_ALL=y 会把所有非 static 符号\n'
+          '\t * 摊在 /proc/kallsyms 上，KSU/SUSFS/KPM 有一批全局函数名字里\n'
+          '\t * 不含 ksu/kernelsu/susfs/ksud，比如 sukisu_super_access、\n'
+          '\t * escape_to_root_for_init、do_kpm、nuke_ext4_sysfs。这些在原厂\n'
+          '\t * 内核里根本不存在，留着就等于贴标签。\n'
           '\t */\n'
-          '\tif (strstr(iter->name, "ksu") || strstr(iter->name, "kernelsu") ||\n'
-          '\t    strstr(iter->name, "susfs") || strstr(iter->name, "ksud")) {\n'
-          '\t\treturn 0;\n'
-          '\t}\n') % MARK
+          '\t{\n'
+          '\t\tstatic const char * const ksu_hidden_syms[] = {\n'
+          '%s'
+          '\t\t};\n'
+          '\t\tint ksu_hidden_i;\n'
+          '\t\tfor (ksu_hidden_i = 0;\n'
+          '\t\t     ksu_hidden_i < (int)ARRAY_SIZE(ksu_hidden_syms);\n'
+          '\t\t     ksu_hidden_i++) {\n'
+          '\t\t\tif (strstr(iter->name, ksu_hidden_syms[ksu_hidden_i]))\n'
+          '\t\t\t\treturn 0;\n'
+          '\t\t}\n'
+          '\t}\n') % (MARK, _KW_C)
 
 
 def main():
