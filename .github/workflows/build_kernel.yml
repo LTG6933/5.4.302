@@ -207,26 +207,24 @@ jobs:
             echo "ERROR: 缺 fix_susfs_inode_guard.py，SUS_PATH 热路径没有空指针防御"
             exit 1
           fi
-          # 把 SUSFS 的运行时伪装默认值直接写进内核，开机即生效。
-          # 这样就不再依赖 /data/adb/susfsctl 与
-          # /data/adb/post-fs-data.d/susfs.sh 这两个本地文件。
-          # 写入内容：uname 显示 5.4.233-qgki-gef02e3e868c2（与 vendor 模块
-          # 的 vermagic 第一段一致，否则 camera.ko 会被拒载）、
-          # 六条 sus_path_loop、四条 sus_map。
+          # 把 SUSFS 的内置默认值写进内核，开机即生效，
+          # 不再依赖 /data/adb/susfsctl 与 /data/adb/post-fs-data.d/susfs.sh。
+          # 这一版只写空清单（sus_path_loop / sus_map 都不预置路径），
+          # uname 与构建时间不伪装，不写任何 my_uname 默认值。
           if [ -f "$KF/susfs_builtin_defaults.py" ]; then
             python3 "$KF/susfs_builtin_defaults.py" . || exit 1
-            # 这三项是功能落地的直接证据，缺任何一项都说明补丁静默失败：
-            #   uname 值  -> 管理器与设置里显示的版本串
-            #   sus_path_loop -> 六条隐藏路径
-            #   sus_map       -> 四条映射
             grep -q "KSU_SUSFS_BUILTIN_DEFAULTS" fs/susfs.c \
               || { echo "ERROR: susfs 内置默认值标记缺失，补丁没生效"; exit 1; }
-            grep -q 'strscpy(my_uname.release, "5.4.233-qgki-gef02e3e868c2"' fs/susfs.c \
-              || { echo "ERROR: uname 伪装默认值没写进去（期望 5.4.233-qgki-gef02e3e868c2）"; exit 1; }
-            grep -q 'strscpy(my_uname.version, "#1 SMP PREEMPT Thu Apr 25 09:57:23 UTC 2024"' fs/susfs.c \
-              || { echo "ERROR: uname version 没写进去"; exit 1; }
-            grep -q "static_branch_enable(&susfs_is_uname_spoof_buffer_set)" fs/susfs.c \
-              || { echo "ERROR: uname spoof static key 没打开，newuname hook 不会替换"; exit 1; }
+            # 反向断言：不许出现硬编码的假版本串。
+            # my_uname / susfs_is_uname_spoof_buffer_set 是 SUSFS 原生标识符，
+            # 在 #ifdef CONFIG_KSU_SUSFS_SPOOF_UNAME 里，CONFIG 关掉就不编译，
+            # 源码里存在是正常的，不能拿它们当判据。
+            for badv in '5.4.233-qgki-gef02e3e868c2' 'Apr 25 09:57:23 UTC 2024'; do
+              if grep -qF "$badv" fs/susfs.c; then
+                echo "ERROR: fs/susfs.c 里还有硬编码假值 [$badv]，这一版不伪装" >&2
+                exit 1
+              fi
+            done
             # 清单已按需求清空：两个数组保留结构，但元素为空。
             # ARRAY_SIZE 为 0，填表那次 for 一次都不执行，不预置任何路径。
             grep -q 'builtin_loop_paths\[\] = { }' fs/susfs.c \
@@ -583,28 +581,36 @@ jobs:
             # 正确落点是 newuname 的系统调用钩子，进程上下文里 copy_from_user、
             # copy_to_user 允许睡眠；而 susfs_spoof_uname() 内部只有
             # read_seqbegin/read_seqretry，纯自旋，两层都安全。
-            python3 "$KF/fix_susfs_uname_spoof.py" . || exit 1
-            grep -q "KSU_SUSFS_UNAME_SPOOF_HOOK" drivers/kernelsu/hook/syscall_event_bridge.c \
-              || { echo "ERROR: uname 钩子没插进去"; exit 1; }
-            grep -q "long __nocfi ksu_hook_susfs_newuname" drivers/kernelsu/hook/syscall_event_bridge.c \
-              || { echo "ERROR: newuname 钩子没有定义"; exit 1; }
-            grep -q "susfs_spoof_uname" drivers/kernelsu/hook/syscall_event_bridge.c \
-              || { echo "ERROR: 钩子里没调用 susfs_spoof_uname"; exit 1; }
-            # susfs_spoof_uname() 内部不做条件判断，会无条件把 my_uname 覆盖进去，
-            # 而 my_uname 初值全零。开机早期 set-uname 还没跑，少了这层判断就会
-            # 把 uname -r 清成空字符串，连带影响系统。必须有 static key 门。
-            grep -q "static_key_enabled(&susfs_is_uname_spoof_buffer_set.key)" \
-              drivers/kernelsu/hook/syscall_event_bridge.c \
-              || { echo "ERROR: 缺少 static_key 判断，开机会把 uname 清空"; exit 1; }
-            grep -q "__NR_uname" drivers/kernelsu/core/init.c \
-              || { echo "ERROR: newuname 钩子没注册（__NR_uname）"; exit 1; }
-            ! grep -q "ksu_register_syscall_hook(__NR_newuname" drivers/kernelsu/core/init.c \
-              || { echo "ERROR: __NR_newuname 在 5.4 源码里不存在，会编译失败"; exit 1; }
+            # uname / 构建时间这一版不伪装，newuname 钩子整段不装。
+            # CONFIG_KSU_SUSFS_SPOOF_UNAME 已经在 defconfig 里关掉，
+            # fs/susfs.c 里 my_uname 相关代码和 susfs_spoof_uname() 都在
+            # #ifdef CONFIG_KSU_SUSFS_SPOOF_UNAME 里，跟着一起不编译。
+            # 反向断言：确认钩子和注册都没被装进去。
+            if grep -q "KSU_SUSFS_UNAME_SPOOF_HOOK" drivers/kernelsu/hook/syscall_event_bridge.c; then
+              echo "ERROR: newuname 钩子还在，uname 会被伪装" >&2
+              exit 1
+            fi
+            if grep -q "ksu_register_syscall_hook(__NR_uname" drivers/kernelsu/core/init.c; then
+              echo "ERROR: newuname 钩子还注册着，去掉它" >&2
+              exit 1
+            fi
+            echo "  newuname 钩子未安装，uname -r / uname -v 走内核原值"
             ! grep -q "ksu_set_spoof_version(__rel" drivers/kernelsu/hook/syscall_event_bridge.c \
               || { echo "ERROR: 仍然存在 kprobe 里调 ksu_set_spoof_version 的写法，会 bootloop"; exit 1; }
+            # SET_UNAME 分支有两处，分属两个分发器：
+            #   ksu_hook_susfs_prctl()   由 fix_susfs_prctl_dispatch.py 注入
+            #   susfs_dispatch_cmd()     由 fix_susfs_reboot_magic.py 注入
+            # 两处都会调 susfs_set_uname()，而那个函数在
+            # #ifdef CONFIG_KSU_SUSFS_SPOOF_UNAME 里定义。CONFIG 关掉时
+            # 两处都必须被同一个 #ifdef 包住，否则链接期 undefined symbol。
             test "$(grep -c 'case CMD_SUSFS_SET_UNAME' drivers/kernelsu/hook/syscall_event_bridge.c)" = "2" \
-              || { echo "ERROR: SET_UNAME 分支数不是 2"; exit 1; }
-            echo "  SUSFS uname 钩子：五处已就位"
+              || { echo "ERROR: SET_UNAME 分支数不是 2（prctl 与 reboot 各一处）" >&2; exit 1; }
+            # 两个 case 都必须各自落在某个 CONFIG_KSU_SUSFS_SPOOF_UNAME 块内。
+            # 这里用 check_spoof_guard.py 而不是 awk：行号配对的 awk 写法在
+            # 遇到不相关的 #endif 时会把更早的 ifdef 行号当成配对，误报通过。
+            # 那个脚本维护真正的嵌套栈，已经用正例/反例/嵌套/#if defined 六组
+            # 用例验证过。
+            python3 "$KF/check_spoof_guard.py" . || exit 1
           fi
           # susfs 扩展的 get 恒返回 0，管理器从那个字段读到的永远是「没有」。
           # 而 2.4.0 的 susfs_init() 只做 INIT_WORK 和打日志，没有任何可查询
@@ -1019,14 +1025,16 @@ jobs:
             echo "  CONFIG_CFI_CLANG 关闭（struct module 888 字节，开机路径回到 #134 的形状）"
             echo "  module_layout CRC 钉在 0x1b5583b8（vendor 模块第一道检查靠它过）"
             sed -i '/CONFIG_KSU_SUSFS/d' "$DFC"
-            # UTS_RELEASE 必须与 vendor 模块的 vermagic 第一段逐字一致，否则
-            # camera.ko 会被 load_module 拒载，相机 HAL 起不来，App 报
-            # "当前相机版本和机型不匹配"。same_magic() 在 has_crcs（模块带
-            # modversions）时用 strcspn 跳过首空格，只比第一段，所以释放串
-            # 定成 5.4.233-qgki-gef02e3e868c2。
-            # 放在 if 外面：apply_ksu=false 时也要生效，否则 OPTS 被清空，
-            # UTS_RELEASE 退回裸 5.4.302，同样对不上。
-            # 用户态看到的 uname 走 SUSFS 伪装，与这里无关，互不干扰。
+            # UTS_RELEASE = 5.4.302 + CONFIG_LOCALVERSION，也就是
+            # 5.4.302-11509ce9-g62792d2b61f7，和设备原厂内核完全一致。
+            # 这一版不做任何版本伪装，uname / /proc/version /
+            # /proc/sys/kernel/osrelease / dmesg 全部显示这个真实值。
+            #
+            # vendor 的 camera.ko 那批是按 5.4.233-qgki-gef02e3e868c2 编的，
+            # vermagic 第一段与本内核不同。但 same_magic() 在 has_crcs
+            # （模块带 modversions）时会用 strcspn 跳过首空格，只比后面那截
+            # SMP preempt mod_unload modversions aarch64，所以第一段不同不影响加载。
+            # 后面那截由 fix_module_arch_vermagic.py 对齐。
             # 这里必须是 #134 实测能开机的那个值。
             # initramfs 里的模块按它编，vermagic 里带的就是这一段；
             # 改成 -qgki-odin-QiuChenly 之后第一段加载失败，卡开机第一屏。
@@ -1073,13 +1081,10 @@ jobs:
                 # HIDE_KSU_SUSFS_SYMBOLS 是 SUSFS 功能项：实现就在
                 OPTS="$OPTS CONFIG_KSU_SUSFS=y CONFIG_KSU_SUSFS_INLINE_HOOK=y"
                 OPTS="$OPTS CONFIG_KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS=y CONFIG_KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG=y"
-                # /proc/config.gz 会把这个 .config 整个摊开给任何进程读，
-                # zgrep CONFIG_KSU 就能确认内核被改过，SUSFS 做的隐藏全部作废。
-                # 原始 odin defconfig 里这两项本来就是 =y（实测真机 config.gz
-                # 7048 行可读），所以必须在 defconfig 里显式关掉。
-                sed -i '/^CONFIG_IKCONFIG/d;/^# CONFIG_IKCONFIG is not set/d' "$DFC"
-                echo '# CONFIG_IKCONFIG is not set' >> "$DFC"
-                echo '# CONFIG_IKCONFIG_PROC is not set' >> "$DFC"
+                # IKCONFIG 这一版保持原始 defconfig 的 =y，不做关闭。
+                # 上一版关掉之后卡在开机第二屏。有人会去读 /proc/config.gz
+                # 判断内核配置，关掉之后读不到，走到了另一条分支。
+                # 等开机确认之后，再单独验证这一项。
                 case "$SPROF" in
                   none)
                     # 只编 susfs.c 本体，所有钩子（SUS_PATH 等）全关。
@@ -1097,7 +1102,7 @@ jobs:
                     echo "  SUSFS 编译项：profile=path_kstat（SUS_PATH + SUS_KSTAT + OPEN_REDIRECT + 日志）"
                     ;;
                   *)
-                    OPTS="$OPTS CONFIG_KSU_SUSFS_SUS_PATH=y CONFIG_KSU_SUSFS_SUS_MOUNT=y CONFIG_KSU_SUSFS_SUS_KSTAT=y CONFIG_KSU_SUSFS_SPOOF_UNAME=y CONFIG_KSU_SUSFS_OPEN_REDIRECT=y CONFIG_KSU_SUSFS_SUS_MAP=y CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER=y"
+                    OPTS="$OPTS CONFIG_KSU_SUSFS_SUS_PATH=y CONFIG_KSU_SUSFS_SUS_MOUNT=y CONFIG_KSU_SUSFS_SUS_KSTAT=y CONFIG_KSU_SUSFS_OPEN_REDIRECT=y CONFIG_KSU_SUSFS_SUS_MAP=y CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER=y"
                     echo "  SUSFS 编译项：profile=full（九项全开）"
                     ;;
                 esac
@@ -1145,6 +1150,12 @@ jobs:
               esac
               echo "  profile=${{ inputs.susfs_profile }} 的关闭项已写入"
             fi
+            # uname / 构建时间这一版一律不伪装，显式关掉，防 Kconfig 的 default y
+            # 把它重新打开。SPOOF_UNAME 一开，SUSFS 的 newuname 钩子就会
+            # 把 my_uname 覆盖进去，uname -r / uname -v 变成固定假值。
+            sed -i '/^CONFIG_KSU_SUSFS_SPOOF_UNAME/d;/^# CONFIG_KSU_SUSFS_SPOOF_UNAME is not set/d' "$DFC"
+            echo '# CONFIG_KSU_SUSFS_SPOOF_UNAME is not set' >> "$DFC"
+            echo "  CONFIG_KSU_SUSFS_SPOOF_UNAME 关闭（uname 显示真实版本与真实构建时间）"
             echo "  defconfig 已追加 SUSFS 项"
           fi
           # MTD / block2mtd / mtdoops 那套 oops 落盘链路这次整块移除了。
@@ -1291,102 +1302,104 @@ jobs:
           fi
           echo "  ksu/susfs 日志静音完成，剩余带关键词打印 0 处"
 
-      - name: Fix runtime utsname and /proc/version
-        # 只改显示出口，绝不碰 init_uts_ns。
+      - name: Assert no version or build-time spoofing
+        # 这一版不伪装 uname、不伪装构建时间、不伪装 /proc/version、
+        # 不伪装 /proc/sys/kernel/osrelease 和 version、不改 linux_banner。
+        # 内核对外显示的全部是真实值：
+        #     uname -r   5.4.302-11509ce9-g62792d2b61f7
+        #     uname -v   #1 SMP PREEMPT <真实编译时间>
+        #     /proc/version                     同 uname
+        #     /proc/sys/kernel/osrelease        同 uname -r
+        #     /proc/sys/kernel/version          同 uname -v
+        #     dmesg 第一行                      同 /proc/version
         #
-        # #166 的教训：之前那版把 init/version.c 里的
-        #     .release = UTS_RELEASE  →  .release = "5.4.233-..."
-        #     .version = UTS_VERSION  →  .version = "#1 SMP PREEMPT ..."
-        # 编译能过、Image 出得来，但刷进去卡开机第一屏，不重启也不 panic
-        # —— 内核活着，userspace 卡住。
+        # 为什么全部拆掉：
+        #   #166 改 init_uts_ns      → 卡第一屏（vendor 模块读到的版本是假的，拒绝初始化）
+        #   #168 加 osrelease 伪装   → 卡第二屏（userspace 拿它做版本比较，走错分支）
+        # 这两次都证明内核版本串不是给人看的装饰，userspace 真的在用它做判断。
+        # 唯一安全的做法就是一律保持真实值。
         #
-        # 原因：init_uts_ns 不是给用户看的字符串，它是内核全局的 uname 数据源。
-        # 改掉之后 vendor 那批 .ko 在 init 里用 utsname()->release 读到的版本
-        # 变成假的，和它们编译时的 5.4.302-11509ce9-g62792d2b61f7 对不上，
-        # 模块直接拒绝初始化，驱动起不来，就是卡第一屏。
-        #
-        # 现在三个出口分开处理：
-        #     uname() 系统调用          SUSFS 的 my_uname hook（改 sys_newuname）
-        #     /proc/version             fs/proc/version.c 两个实参换字面量
-        #     /proc/sys/kernel/osrelease 读路径覆盖（proc_do_uts_string 那次 memcpy 之后）
-        #     /proc/sys/kernel/version   同上
-        #     dmesg 第一行               init/version.c 的 linux_banner 字符串换成字面量
-        #
-        # 五个出口全部对齐到同一个值，任何两个互相比对都看不出差异。
-        #
-        # /proc/sys/kernel/osrelease 为什么不能改 .data：
-        #   utsname_sysctl.c 的 get_uts() 是这样做地址换算的 ——
-        #     which = (which - (char *)&init_uts_ns) + (char *)uts_ns;
-        #   它把 .data 相对 &init_uts_ns 的偏移量加到当前 namespace 上。
-        #   .data 一旦指向别的数组，偏移就没意义，算出的地址落在
-        #   无关内存里，紧接着 memcpy(tmp_data, get_uts(table), 65)
-        #   就是越界读，开机路径直接崩。
-        #   所以那两个 .data 原样不动，改的是 proc_do_uts_string() 里
-        #   memcpy 之后、proc_dostring 之前那一段：只覆盖读出来的副本，
-        #   get_uts() 照常调用，地址换算不受影响。写路径完全放过。
-        #
-        # UTS_RELEASE / UTS_VERSION 两个宏原样保留，kernel/module.c 的
-        # same_magic() 要用 UTS_RELEASE 比 vendor vermagic。
-        #
-        # linux_banner 这次改成固定值。它和 vermagic 不是一回事：
-        #   linux_banner 是 init/version.c 里拼的字符串常量
-        #   VERMAGIC_STRING 是 include/linux/vermagic.h 里用 UTS_RELEASE 宏拼的
-        # 只换 banner 的字符串，宏不动，vermagic 仍是真实的
-        # 5.4.302-11509ce9-g62792d2b61f7，vendor 模块不受影响。
-        #
-        # 代价是 dmesg 第一行不再显示真实版本。要分辨编的是哪一版，
-        # 看 Image 的字节数或构建号就行，不影响使用。
+        # 版本串来自 CONFIG_LOCALVERSION="-11509ce9-g62792d2b61f7"，
+        # 与 vendor 模块的 vermagic 天然一致，不需要任何对齐 hack。
         run: |
           set -e
           cd kernel
-          KF5="${{ github.workspace }}/kernel_files"
-          if [ ! -f "$KF5/patch_proc_version.py" ]; then
-            echo "ERROR: 缺 kernel_files/patch_proc_version.py" >&2
-            exit 1
-          fi
-          python3 "$KF5/patch_proc_version.py" . || exit 1
-          echo "=== 落点确认 ==="
-          # 1) /proc/version 必须改成字面量
-          grep -q 'KSU_FIXED_PROC_VERSION' fs/proc/version.c \
-            || { echo "ERROR: fs/proc/version.c 没改，/proc/version 还是真实版本" >&2; exit 1; }
-          grep -q '5.4.233-qgki-gef02e3e868c2' fs/proc/version.c \
-            || { echo "ERROR: /proc/version 的 release 不是目标串" >&2; exit 1; }
-          grep -q '#1 SMP PREEMPT Thu Apr 25 09:57:23 UTC 2024' fs/proc/version.c \
-            || { echo "ERROR: /proc/version 的 version 不是目标串" >&2; exit 1; }
-          # 2) init_uts_ns 必须还是宏。#166 就是死在这一条上：
-          #    改掉它，vendor 模块读到的版本和编译时不符，拒绝初始化，卡第一屏。
+          echo "=== 反向断言：所有版本出口都必须保持真实 ==="
+
+          # 1) init_uts_ns 必须是宏。改它会卡第一屏。
           grep -qE '^\s*\.release\s*=\s*UTS_RELEASE[,\s]' init/version.c \
-            || { echo "ERROR: init_uts_ns.release 不是 UTS_RELEASE 了 —— 改它会卡开机第一屏" >&2; exit 1; }
+            || { echo "ERROR: init_uts_ns.release 不是 UTS_RELEASE 了" >&2; exit 1; }
           grep -qE '^\s*\.version\s*=\s*UTS_VERSION[,\s]' init/version.c \
-            || { echo "ERROR: init_uts_ns.version 不是 UTS_VERSION 了 —— 改它会卡开机第一屏" >&2; exit 1; }
+            || { echo "ERROR: init_uts_ns.version 不是 UTS_VERSION 了" >&2; exit 1; }
           if grep -qE '^\s*\.(release|version)\s*=\s*"' init/version.c; then
             echo "ERROR: init/version.c 里出现了字面量赋值，init_uts_ns 被改了" >&2
-            echo "       init_uts_ns 是内核全局 uname 数据源，改它会让 vendor 模块拒绝初始化" >&2
             exit 1
           fi
-          grep -q 'UTS_RELEASE' init/version.c \
-            || { echo "ERROR: init/version.c 里 UTS_RELEASE 不见了，vermagic 会跟着变" >&2; exit 1; }
-          # 3) utsname_sysctl.c 的 .data 必须仍指向 init_uts_ns。
-          #    get_uts() 靠这个地址算偏移，换掉就是越界读。
+
+          # 2) linux_banner 不许换成字面量
+          if grep -q 'KSU_FIXED_BANNER' init/version.c; then
+            echo "ERROR: linux_banner 被换成固定值了" >&2
+            exit 1
+          fi
+          grep -qE '"Linux version "\s*UTS_RELEASE' init/version.c \
+            || { echo "ERROR: linux_banner 里不是 UTS_RELEASE 拼接，被改过" >&2; exit 1; }
+
+          # 3) /proc/version 不许改
+          if grep -q 'KSU_FIXED_PROC_VERSION' fs/proc/version.c; then
+            echo "ERROR: fs/proc/version.c 被改过，/proc/version 是假值" >&2
+            exit 1
+          fi
+          grep -q 'utsname()->release' fs/proc/version.c \
+            || { echo "ERROR: fs/proc/version.c 里的 release 实参不是 utsname()->release 了" >&2; exit 1; }
+
+          # 4) /proc/sys/kernel/osrelease 与 version 的读路径不许碰
           if [ -f kernel/utsname_sysctl.c ]; then
+            if grep -q 'KSU_FIXED_UTSNAME_SYSCTL' kernel/utsname_sysctl.c; then
+              echo "ERROR: utsname_sysctl.c 里还有读路径伪装，userspace 版本判断会走错分支" >&2
+              exit 1
+            fi
             grep -q '\.data\s*=\s*init_uts_ns\.name\.release' kernel/utsname_sysctl.c \
-              || { echo "ERROR: utsname_sysctl.c 的 osrelease .data 被改了，get_uts 会算错地址越界读" >&2; exit 1; }
+              || { echo "ERROR: osrelease 的 .data 没指向 init_uts_ns.name.release" >&2; exit 1; }
             grep -q '\.data\s*=\s*init_uts_ns\.name\.version' kernel/utsname_sysctl.c \
-              || { echo "ERROR: utsname_sysctl.c 的 version .data 被改了，get_uts 会算错地址越界读" >&2; exit 1; }
+              || { echo "ERROR: version 的 .data 没指向 init_uts_ns.name.version" >&2; exit 1; }
           fi
-          # 4) linux_banner 也必须换掉。dmesg 第一行就是它，留着真实版本的话，
-          #    uname 显示 5.4.233 而 dmesg 显示 5.4.302，两个值一对就露了。
-          grep -q 'KSU_FIXED_BANNER' init/version.c \
-            || { echo "ERROR: linux_banner 没换成固定值，dmesg 第一行会和 uname 对不上" >&2; exit 1; }
-          if grep -qE '"Linux version "\s*UTS_RELEASE' init/version.c; then
-            echo "ERROR: linux_banner 里仍是 UTS_RELEASE，dmesg 会显示真实版本" >&2
-            exit 1
+
+          # 5) newuname 钩子不许装（那是 SUSFS 伪装 uname 的入口）
+          # fix_susfs_uname_spoof.py 会改三个文件，这一版一个都不许被动过：
+          #   syscall_event_bridge.c  注入 newuname 钩子本体
+          #   syscall_event_bridge.h  注入钩子声明
+          #   core/init.c             注册 __NR_uname
+          for f in drivers/kernelsu/hook/syscall_event_bridge.c \
+                   drivers/kernelsu/hook/syscall_event_bridge.h \
+                   drivers/kernelsu/core/init.c; do
+            [ -f "$f" ] || continue
+            for m in KSU_SUSFS_UNAME_SPOOF_HOOK ksu_hook_susfs_newuname; do
+              if grep -q "$m" "$f"; then
+                echo "ERROR: $f 里还有 $m，uname 会被伪装" >&2
+                exit 1
+              fi
+            done
+          done
+          if [ -f drivers/kernelsu/core/init.c ]; then
+            if grep -q 'ksu_register_syscall_hook(__NR_uname' drivers/kernelsu/core/init.c; then
+              echo "ERROR: newuname 钩子还注册着，去掉它" >&2
+              exit 1
+            fi
           fi
-          echo "  /proc/version 固定为 5.4.233-qgki-gef02e3e868c2"
-          echo "  /proc/sys/kernel/osrelease 与 version 读路径已伪装"
-          echo "  dmesg 第一行已固定，与 uname 一致"
-          echo "  init_uts_ns 未改动，vendor 模块在 init 里读到的仍是真实版本"
-          echo "  UTS_RELEASE 宏未动，vermagic 仍是 5.4.302-11509ce9-g62792d2b61f7"
+
+          # 6) 源码里不许残留目标假串
+          for bad in '5.4.233-qgki-gef02e3e868c2' 'Thu Apr 25 09:57:23 UTC 2024'; do
+            if grep -rqF "$bad" fs/proc/version.c init/version.c kernel/utsname_sysctl.c 2>/dev/null; then
+              echo "ERROR: 源码里还有假值 [$bad]" >&2
+              exit 1
+            fi
+          done
+
+          echo "  uname -r / uname -v                 真实值"
+          echo "  /proc/version                       真实值"
+          echo "  /proc/sys/kernel/osrelease / version 真实值"
+          echo "  dmesg 第一行                         真实值"
+          echo "  init_uts_ns 未改动，vermagic 与 vendor 模块天然一致"
 
       - name: ccache restore
         uses: actions/cache/restore@v4
@@ -1397,7 +1410,8 @@ jobs:
             ccache-${{ inputs.defconfig }}-
 
       - name: Fix MODULE_ARCH_VERMAGIC for vendor vermagic match
-        # vendor 的 camera.ko 的 .modinfo 写着
+        # vendor 的 camera.ko 的 .modinfo 写着（第一段是它自己那棵树的版本，
+        # 与本内核的 5.4.302-11509ce9-g62792d2b61f7 不同，靠 strcspn 跳过）
         #   vermagic=5.4.233-qgki-gef02e3e868c2 SMP preempt mod_unload modversions aarch64
         # 而 kernel/module.c 的 same_magic() 在模块带 modversions 时
         # has_crcs 为真，用 strcspn(amagic," ") 跳掉 UTS_RELEASE 那一段，
@@ -1475,9 +1489,9 @@ jobs:
         # scripts/setlocalversion 末尾有一段：工作树只要有未提交改动，就在
         # UTS_RELEASE 后面追加一个 "+"。我们在编译前改了 susfs.c、
         # defconfig 等等，工作树必然是脏的，所以内核版本会变成
-        #   5.4.233-qgki-gef02e3e868c2+
-        # 而 vendor 的 camera.ko 的 vermagic 是
-        #   5.4.233-qgki-gef02e3e868c2
+        #   5.4.302-11509ce9-g62792d2b61f7+
+        # 而内核该给用户看的是
+        #   5.4.302-11509ce9-g62792d2b61f7
         # 差这一个字符，kernel/module.c 的 same_magic() 就 strcmp 失败，
         # load_module() 返回 -ENOEXEC，用户态 insmod 显示 "Exec format error"。
         # 后果是整批 vendor 模块全部拒载，lsmod 输出为空，相机 HAL 起不来。
@@ -1580,19 +1594,6 @@ jobs:
           #
           # 关 CFI 之后 struct module 是 888 字节，靠 pin_module_layout_crc.py
           # 把 CRC 钉在 0x1b5583b8，vendor 模块的 module_layout 那一项照样对得上。
-          # /proc/config.gz 必须不存在。它是唯一能把整个 .config 摊给
-          # 任何 App 读的入口，zgrep CONFIG_KSU 一查就知道内核被改过。
-          # defconfig 里关了不等于 out/.config 里关了，这里查实际产物。
-          if grep -q "^CONFIG_IKCONFIG=y" out/.config; then
-            echo "ERROR: CONFIG_IKCONFIG 还是开着的，/proc/config.gz 会暴露全部配置" >&2
-            exit 1
-          fi
-          if grep -q "^CONFIG_IKCONFIG_PROC=y" out/.config; then
-            echo "ERROR: CONFIG_IKCONFIG_PROC 还是开着的，/proc/config.gz 可读" >&2
-            exit 1
-          fi
-          echo "  /proc/config.gz 已关闭（IKCONFIG / IKCONFIG_PROC 都不在）"
-
           if grep -q "^CONFIG_CFI_CLANG=y" out/.config; then
             echo "ERROR: CONFIG_CFI_CLANG 被打开了，会卡第一屏" >&2
             exit 1
