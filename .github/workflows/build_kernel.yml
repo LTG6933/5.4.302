@@ -344,36 +344,37 @@ jobs:
               if [ -f "$f" ]; then echo "    $f: $(grep -c susfs "$f") 处"; fi
             done
           fi
-      - name: Apply 5.10 backports and tree fixes
+      - name: Skip 5.10 backports (baseline step, disabled for bisection)
+        # #134 能开机，#158 不能，两者 kernel_size 差 67584 字节。
+        # #134 之后新加的最重的一项就是 apply_510_backports.py，它动三处：
+        #   security/selinux/hooks.c  在 check_nnp_nosuid() 里无条件插一段
+        #                             security_secid_to_secctx() 调用，那函数在
+        #                             每一次 execve 上都会走
+        #   include/linux/seccomp.h   给 struct seccomp 加 atomic_t filter_count，
+        #                             这个结构内嵌在 task_struct 里
+        #   kernel/module.c           撤掉 MODULE_INIT_IGNORE_* 两条 flag
+        #
+        # 第三条现在已经不需要：module.c 里那两条 flag 早在 #150 就清掉了，
+        # 现在的树本来就没有它们。前两条则从未被独立验证过 —— #150 之后每一版
+        # 都带着它们，而每一版都卡第一屏。
+        #
+        # 所以这一步先整个停掉，让树退回到 #134 那个形状，看能不能开机。
+        # 能开机就锁定在 hooks.c 或 seccomp.h 那两处；还卡屏就说明问题在别的地方。
         run: |
-          set -e
           cd kernel
-          KF="$GITHUB_WORKSPACE/kernel_files"
-          # 1e 必须无条件执行：Nova 的 ksud 需要 SELinux 放行（init exec su），
-          # 且新 KSU 依赖 seccomp.filter_count；这些与是否覆盖 SUSFS 无关。
-          echo "=== 1e) 补齐 5.10 特性 / 修正树内遗留 ==="
-          if [ -f "$KF/apply_510_backports.py" ]; then
-            python3 "$KF/apply_510_backports.py" . || exit 1
-            # 这两个 flag 一旦被强插，check_modinfo() 里的 modmagic 会被置 NULL、
-            # 直接跳进 try_to_force_load()，而 check_version() 的 CRC 比对也被
-            # 整条跳过。后果是：FORCE_LOAD 开时任何模块都被硬塞进来、旧模块
-            # 带动错位符号把内核 panic 掉；FORCE_LOAD 关时所有模块一律
-            # -ENOEXEC 且零日志。两种都不对，所以这里必须确认为 0 处。
-            if grep -q 'flags |= MODULE_INIT_IGNORE_MODVERSIONS' kernel/module.c; then
-              echo "ERROR: module.c 里还插着 IGNORE_MODVERSIONS，CRC 校验会被跳过" >&2
-              exit 1
+          echo "  已停用 5.10 backports（本轮用于二分定位）"
+          for f in security/selinux/hooks.c include/linux/seccomp.h kernel/module.c; do
+            if grep -q 'ksu_sid' "$f" 2>/dev/null; then
+              echo "  WARN: $f 里还留着上一版的 ksu_sid 补丁" >&2
             fi
-            if grep -q 'flags |= MODULE_INIT_IGNORE_VERMAGIC' kernel/module.c; then
-              echo "ERROR: module.c 里还插着 IGNORE_VERMAGIC，vermagic 会被强制忽略" >&2
-              exit 1
-            fi
-            echo "  module.c: 两道校验保持生效（vermagic 真比较、CRC 真比对）"
-          else
-            echo "  WARN: apply_510_backports.py 不在 kernel_files/，跳过"
+          done
+          if grep -q 'filter_count' include/linux/seccomp.h 2>/dev/null; then
+            echo "  WARN: seccomp.h 里还留着 filter_count 字段" >&2
           fi
-          if [ -f "$KF/fix_tree.py" ]; then
-            python3 "$KF/fix_tree.py" . || exit 1
-          fi
+          grep -q 'flags |= MODULE_INIT_IGNORE_MODVERSIONS' kernel/module.c \
+            && { echo "ERROR: module.c 里还有强制 flag，本版要求干净" >&2; exit 1; } || true
+          echo "  module.c 无强制 flag，selinux/seccomp 不做改动"
+
       - name: Integrate SukiSU-Nova (1/3 clone + swap)
         run: |
           set -e
