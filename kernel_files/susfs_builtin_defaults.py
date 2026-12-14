@@ -80,12 +80,9 @@ BUILTIN_INIT = '''	INIT_WORK(&susfs_extra_works, susfs_run_extra_works);
 		 * 内核在它上面做循环挂载，任何读 /proc/mounts 的程序拿到的内容
 		 * 都会变形，bash 启动时正是靠它建路径判断，链条会断在这里。
 		 */
-		static const char * const builtin_loop_paths[] = {
-			"/data/adb",
-			"/data/local",
-			"/debug_ramdisk",
-			"/sys/kernel/tracing",
-		};
+		/* 空清单：sus_path_loop 不预置任何路径，全部交给管理器运行时下发。
+		 * 保持数组形态（不删结构），ARRAY_SIZE 为 0，下面那次 for 不执行。 */
+		static const char * const builtin_loop_paths[] = { };
 		int bi;
 		for (bi = 0; bi < (int)ARRAY_SIZE(builtin_loop_paths); bi++) {
 			struct st_susfs_sus_path_list *bl;
@@ -117,12 +114,8 @@ BUILTIN_WORK = ANCHOR_WORK + '''#ifdef CONFIG_KSU_SUSFS_SUS_MAP
 	{
 		static bool builtin_map_done;
 		if (!builtin_map_done) {
-			static const char * const builtin_map_paths[] = {
-				"/data/adb/",
-				"/data/local/",
-				"/dev/mnt/",
-				"/vendor/bin/",
-			};
+			/* 空清单：sus_map 不预置任何路径，全部交给管理器运行时下发。 */
+			static const char * const builtin_map_paths[] = { };
 			int mi;
 			builtin_map_done = true;
 			for (mi = 0; mi < (int)ARRAY_SIZE(builtin_map_paths); mi++) {
@@ -179,10 +172,15 @@ def main():
         if need not in s:
             print('ERROR: 插入后找不到 %s' % need)
             return 1
+    # 清单已按需求清空，反过来断言：八条旧路径一条都不许再出现。
     for path in ('"/data/adb"', '"/data/local"', '"/debug_ramdisk"',
                  '"/sys/kernel/tracing"', '"/dev/mnt/"', '"/vendor/bin/"'):
-        if path not in s:
-            print('ERROR: 插入后找不到路径 %s' % path)
+        if path in s:
+            print('ERROR: 清单应为空，但 %s 仍在 fs/susfs.c 里' % path)
+            return 1
+    for shape in ('builtin_loop_paths[] = { }', 'builtin_map_paths[] = { }'):
+        if shape not in s:
+            print('ERROR: 空清单形态不对，找不到 %s' % shape)
             return 1
     for bad in ('"/proc/mounts"', '"/data/media/0/Android/data/bin.mt.plus"'):
         if bad in s:
@@ -191,7 +189,7 @@ def main():
 
     with io.open(p, 'w', encoding='utf-8') as f:
         f.write(s)
-    print('%s: 已写入内置默认值（uname + 4 条 sus_path_loop + 4 条 sus_map）' % TARGET)
+    print('%s: 已写入内置默认值（uname 固定值；sus_path_loop / sus_map 清单为空）' % TARGET)
     return 0
 
 
