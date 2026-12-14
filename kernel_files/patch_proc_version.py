@@ -23,8 +23,8 @@
 为什么不改 Makefile / UTS_RELEASE
 ---------------------------------
 include/generated/utsrelease.h 里的 UTS_RELEASE 被 kernel/module.c 的
-same_magic() 用来比 vendor 模块的 vermagic。整个换掉之后 camera.ko
-那批模块全部 -ENOEXEC，lsmod 空，相机起不来。
+same_magic() 用来比 vendor 模块的 vermagic。整个换掉之后
+整批 vendor 模块全部 -ENOEXEC，lsmod 空，驱动全掉。
 本脚本只替换 init_uts_ns 里那两个初始化项，
 UTS_RELEASE / UTS_VERSION 两个宏本身原样保留，
 vermagic 继续按真实值 5.4.302-11509ce9-g62792d2b61f7 比对。

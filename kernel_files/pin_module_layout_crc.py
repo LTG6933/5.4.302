@@ -16,7 +16,7 @@ CRC 跟原内核一致。
     #151 51870208 有 cfi_check 卡第一屏
     #155 51870208 有 cfi_check 卡第一屏
     #156 51870208 有 cfi_check 卡第一屏（且全拒，黑屏）
-    #157 51870208 有 cfi_check 卡第一屏（只拒 camera，其余模块全在）
+    #157 51870208 有 cfi_check 卡第一屏（只拒相机链，其余模块全在）
 
 #157 把相机彻底摘出启动路径，系统驱动全部保留，还是黑屏加振动。那就跟模块
 无关了，是 struct module 被人为撑大之后，某处依赖旧偏移的代码在启动时踩空。
@@ -53,13 +53,13 @@ module_layout CRC。
 
     0x1b5583b8
 
-这个值来自 vendor camera.ko 的 __versions 表里 module_layout 那一项，也是原内核
+这个值来自 vendor 模块的 __versions 表里 module_layout 那一项，也是原内核
 自己能接受的唯一值。
 
 于是：
   - struct module 保持 888 字节，一个字段都不动 → 启动路径跟原内核一致
   - module_layout 的 CRC 被钉成 0x1b5583b8 → check_modstruct_version() 放行
-  - camera.ko 的 290 条 __versions 里，module_layout 这一条对上了
+  - vendor 模块的 __versions 里，module_layout 这一条对上了
   - 其余 289 个符号的 CRC 由 genksyms 正常计算，与 struct module 无关，不受影响
 
 check_version() 里 crc 参数是 const s32 *，而 struct modversion_info.crc 是
@@ -96,7 +96,7 @@ INJECT = '''/* %s
  *     .long  __crc_module_layout
  * 弱定义。这里给一个强定义，链接器就用这份，genksyms 算出来的被丢掉。
  *
- * 0x1b5583b8 来自 vendor camera.ko 的 __versions 表里 module_layout 那一项，
+ * 0x1b5583b8 是原内核给整批 vendor 模块生成的 module_layout CRC，
  * 也是原内核能接受的唯一值。钉住之后 struct module 保持 888 字节不用动，
  * 启动路径跟原内核一致 —— 之前那五版把 sizeof 从 888 撑到 896，全部卡在
  * 开机第一屏并黑屏，#157 已经证明那跟模块无关。
