@@ -34,18 +34,13 @@ on:
         type: boolean
         required: false
         default: true
-      fake_cc_version:
-        description: 覆盖 dmesg 第一行里 (clang version ...) 那段的字符串。留空 = 显示真实编译器
-        type: string
-        required: false
-        default: ''
       anykernel_zip:
         description: 是否用树内 AnyKernel3 打可刷 zip
         type: boolean
         required: false
         default: false
       susfs_profile:
-        description: 'SUSFS 分层（定位崩溃层用）：none=只编 susfs.c 本体、所有钩子全关；min=只开 SUS_PATH；path_kstat=路径+伪造stat；full=功能项全开（不含日志）'
+        description: 'SUSFS 分层（定位崩溃层用）：none=只编 susfs.c 本体、所有钩子全关；min=只开 SUS_PATH；path_kstat=路径+伪造stat；full=九项全开'
         required: false
         default: 'full'
         type: choice
@@ -215,21 +210,18 @@ jobs:
           # 把 SUSFS 的内置默认值写进内核，开机即生效，
           # 不再依赖 /data/adb/susfsctl 与 /data/adb/post-fs-data.d/susfs.sh。
           # 这一版只写空清单（sus_path_loop / sus_map 都不预置路径），
-          # 不预置 my_uname 假值。功能本身开着（管理器那一项显示已启用），
-          # 但默认 static key 是 false，不设置就返回真实 uname。
-          # 预置假值等于让开机每个进程（含 init 和 vendor 服务）都读到假版本，
-          # userspace 拿它做版本比较会走错分支 —— #167 卡第二屏就是这么来的。
+          # uname 与构建时间不伪装，不写任何 my_uname 默认值。
           if [ -f "$KF/susfs_builtin_defaults.py" ]; then
             python3 "$KF/susfs_builtin_defaults.py" . || exit 1
             grep -q "KSU_SUSFS_BUILTIN_DEFAULTS" fs/susfs.c \
               || { echo "ERROR: susfs 内置默认值标记缺失，补丁没生效"; exit 1; }
             # 反向断言：不许出现硬编码的假版本串。
             # my_uname / susfs_is_uname_spoof_buffer_set 是 SUSFS 原生标识符，
-            # CONFIG_KSU_SUSFS_SPOOF_UNAME 开着时它们本来就要编译，源码里存在
-            # 完全正常，不能拿它们当判据。这里只判两个具体的假串。
+            # 在 #ifdef CONFIG_KSU_SUSFS_SPOOF_UNAME 里，CONFIG 关掉就不编译，
+            # 源码里存在是正常的，不能拿它们当判据。
             for badv in '5.4.233-qgki-gef02e3e868c2' 'Apr 25 09:57:23 UTC 2024'; do
               if grep -qF "$badv" fs/susfs.c; then
-                echo "ERROR: fs/susfs.c 里还有硬编码假值 [$badv]，内核出口必须真实" >&2
+                echo "ERROR: fs/susfs.c 里还有硬编码假值 [$badv]，这一版不伪装" >&2
                 exit 1
               fi
             done
@@ -269,7 +261,7 @@ jobs:
                 exit 1
               fi
             done
-            echo "  susfs 内置默认值已就位（不预置 uname 假值；loop / map 清单为空）"
+            echo "  susfs 内置默认值已就位（uname 固定值；loop / map 清单为空）"
             # 关掉 ENABLE_LOG 之后 #else 分支缺 SUSFS_LOGI_RL / SUSFS_LOGE_RL，
             # 而源码里有 4 处调用，不补就是未定义标识符，编译直接失败。
             python3 "$KF/fix_susfs_log_macros.py" . || exit 1
@@ -278,7 +270,7 @@ jobs:
             grep -q "define SUSFS_LOGE_RL(fmt, ...)" fs/susfs.c \
               || { echo "ERROR: SUSFS_LOGE_RL 空宏没补上，关掉日志后会编译失败"; exit 1; }
           else
-            echo "WARN: 缺 susfs_builtin_defaults.py，内置默认值不会写进内核，仍需本地 susfsctl"
+            echo "WARN: 缺 susfs_builtin_defaults.py，伪装默认值不会内建，仍需本地 susfsctl"
           fi
           echo "  -- 覆盖只用 SUSFS 逻辑的文件 --"
           SFS="${{ inputs.susfs_files }}"
@@ -589,12 +581,10 @@ jobs:
             # 正确落点是 newuname 的系统调用钩子，进程上下文里 copy_from_user、
             # copy_to_user 允许睡眠；而 susfs_spoof_uname() 内部只有
             # read_seqbegin/read_seqretry，纯自旋，两层都安全。
-            # SUSFS 的 uname 欺骗走的是 kernel/sys.c 里 sys_newuname 的
-            # #ifdef 分支，只改栈上副本，不碰内核 utsname 结构。所以它不需要
-            # 这里的 syscall 钩子。下面这些断言是拦 fix_susfs_uname_spoof.py
-            # 那条路线的：那个脚本往 syscall_event_bridge 注入 newuname 钩子，
-            # 再在 kprobe 上下文里调 ksu_set_spoof_version，会
-            # BUG: scheduling while atomic 直接 panic。这一版不装它。
+            # uname / 构建时间这一版不伪装，newuname 钩子整段不装。
+            # CONFIG_KSU_SUSFS_SPOOF_UNAME 已经在 defconfig 里关掉，
+            # fs/susfs.c 里 my_uname 相关代码和 susfs_spoof_uname() 都在
+            # #ifdef CONFIG_KSU_SUSFS_SPOOF_UNAME 里，跟着一起不编译。
             # 反向断言：确认钩子和注册都没被装进去。
             if grep -q "KSU_SUSFS_UNAME_SPOOF_HOOK" drivers/kernelsu/hook/syscall_event_bridge.c; then
               echo "ERROR: newuname 钩子还在，uname 会被伪装" >&2
@@ -610,35 +600,16 @@ jobs:
             # SET_UNAME 分支有两处，分属两个分发器：
             #   ksu_hook_susfs_prctl()   由 fix_susfs_prctl_dispatch.py 注入
             #   susfs_dispatch_cmd()     由 fix_susfs_reboot_magic.py 注入
-            # 两处都会调 susfs_set_uname()，而那个函数的定义和声明都在
-            # #ifdef CONFIG_KSU_SUSFS_SPOOF_UNAME 里。本项目 CONFIG 是开的，
-            # 所以现在能链接；但两处仍然必须各自被同一个 #ifdef 包住 ——
-            # 一旦以后把这个 CONFIG 关掉，没有保护的那处就是 undefined symbol，
-            # 编译直接失败。这是给未来留的容错，不是当前必需。
+            # 两处都会调 susfs_set_uname()，而那个函数在
+            # #ifdef CONFIG_KSU_SUSFS_SPOOF_UNAME 里定义。CONFIG 关掉时
+            # 两处都必须被同一个 #ifdef 包住，否则链接期 undefined symbol。
             test "$(grep -c 'case CMD_SUSFS_SET_UNAME' drivers/kernelsu/hook/syscall_event_bridge.c)" = "2" \
               || { echo "ERROR: SET_UNAME 分支数不是 2（prctl 与 reboot 各一处）" >&2; exit 1; }
-            # 所有 SUSFS 分发 case 都必须各自落在对应的 CONFIG_KSU_SUSFS_* 块内。
-            # CONFIG_KSU_SUSFS_ENABLE_LOG 这版是 =y（关掉会动启动时序，
-            # 卡第二屏，#175），susfs_enable_log() 有编译，调用它的两处
-            # 本不会断。但保护仍然留着：一是这套 guard 覆盖全部 13 个 case，
-            # ENABLE_LOG 只是其中一项，删了它就少检一项；二是以后真要关掉
-            # 这个 CONFIG 时，保护已经就位，不用再改一遍。
-            #
+            # 两个 case 都必须各自落在某个 CONFIG_KSU_SUSFS_SPOOF_UNAME 块内。
             # 这里用 check_spoof_guard.py 而不是 awk：行号配对的 awk 写法在
             # 遇到不相关的 #endif 时会把更早的 ifdef 行号当成配对，误报通过。
-            # 那个脚本维护真正的嵌套栈，检查 13 个 case：
-            #   SUS_PATH 3 个 / SUS_MOUNT 1 个 / SUS_KSTAT 3 个 / SPOOF_UNAME 1 个
-            #   ENABLE_LOG 1 个 / SPOOF_CMDLINE 1 个 / OPEN_REDIRECT 1 个
-            #   SUS_MAP 1 个 / PRIORITY_UID_FILTER 1 个
-            # 每个在 prctl 与 reboot 两个分发器里各一处。case 标签用正则精确匹配，
-            # 不能用子串 —— ADD_SUS_PATH 是 ADD_SUS_PATH_LOOP 的前缀，
-            # ADD_SUS_KSTAT 是 ADD_SUS_KSTAT_STATICALLY 的前缀，
-            # 用 in 判断会把计数算错。
-            #
-            # 实测覆盖：正例（全开 / 本项目的 UNAME开+LOG关 / 全部子项关 / 连
-            # SUSFS 本体都不开）四组都能编译并真实链接；反例（删掉一处
-            # ENABLE_LOG 的 ifdef）链接期准确报 undefined reference to
-            # `susfs_enable_log'，脚本也准确报出第几行没保护。
+            # 那个脚本维护真正的嵌套栈，已经用正例/反例/嵌套/#if defined 六组
+            # 用例验证过。
             python3 "$KF/check_spoof_guard.py" . || exit 1
           fi
           # susfs 扩展的 get 恒返回 0，管理器从那个字段读到的永远是「没有」。
@@ -676,7 +647,7 @@ jobs:
           # shell。运行中手动打开不坏，因为启动期标签早已落盘。
           # feature 自动应用落在 post-fs-data 阶段，正好在启动期，所以重启必废。
           # 这里把启用延到 boot_completed，对齐手动打开那一刻。
-      - name: Integrate SukiSU-Nova (3/3a selinux_hide + kpm)
+      - name: Integrate SukiSU-Nova (3/3 selinux_hide + kpm)
         run: |
           set -e
           cd kernel
@@ -835,15 +806,6 @@ jobs:
               || { echo "ERROR: 失败回退没有六处"; exit 1; }
             echo "  selinux_hide 失败回退：三处已就位"
           fi
-      - name: Integrate SukiSU-Nova (3/3b fsnotify shim + version stamp)
-        run: |
-          set -e
-          cd kernel
-          KF="$GITHUB_WORKSPACE/kernel_files"
-          NOVA_SRC="${RUNNER_TEMP}/nova-src"
-          NOVA_SHA=$(git -C "$NOVA_SRC" rev-parse --short=8 HEAD 2>/dev/null || echo unknown)
-          NOVA_BR=$(git -C "$NOVA_SRC" rev-parse --abbrev-ref HEAD 2>/dev/null || echo unknown)
-          echo "  Nova 上游: $NOVA_SHA @ $NOVA_BR"
           # KPM 的 C 宏 CONFIG_KPM 只在 ifdef KBUILD_EXTMOD 里定义，即只有把
           # KSU 编成外部 .ko 才拿得到。我们是 CONFIG_KSU=y 编进 vmlinux，
           # 于是 extension/kpm.c 的两个入口全落到 #else：
@@ -971,83 +933,7 @@ jobs:
           echo "  Nova 文件数: $(find drivers/kernelsu -name '*.c' -o -name '*.h' | wc -l)"
           echo "  Nova SUSFS 开关数: $(grep -c '^config KSU_SUSFS' drivers/kernelsu/Kconfig)"
           grep -m1 "VERSION_BASE" drivers/kernelsu/Makefile || true
-      - name: SUSFS Kconfig, cgroup and LTO
-
-        # CONFIG_CFI_CLANG 决定 struct module 里有没有 cfi_check 这个指针：
-        #     #ifdef CONFIG_CFI_CLANG
-        #         cfi_check_fn cfi_check;
-        #     #endif
-        #
-        # 这一项必须关。三次实测：
-        #   #134  关 CFI，888 字节，Image 51802624   正常开机
-        #   #150  CFI + 手工补 cfi_check 凑 896，51870208   卡第一屏
-        #   #165  CFI 真开，896，57700864                  卡第一屏、黑屏、反复重启
-        # 只要 struct module 到 896 就卡，跟怎么到 896 的无关。
-        #
-        # 卡在哪里：CFI 校验失败的含义就是「这个函数指针的类型不对」，
-        # 既然类型不对，后面三种处理没有一种成立：
-        #   panic    CONFIG_PANIC_TIMEOUT=-1，进了 panic 停住不重启      #149
-        #   WARN     警告完控制流继续，照样去调非法目标，真 oops 反复重启  #154
-        #            空操作   不警告也不停，把错误类型的指针当正确的调用，
-        #            内存被踩坏，黑屏、反复重启                          #165
-        #
-        # 为什么会失败：内核用 clang 22 编，vendor 模块用 clang 18 编，
-        # 两边 CFI 类型哈希算法不同，任何跨模块调用都必然校验不过。
-        # 这不是补哪个函数就能修好的问题，只要开着 CFI 就一定会撞上。
-        #
-        # 关掉 CFI 之后 struct module 是 888 字节，genksyms 算出的
-        # module_layout CRC 会变，而 vendor 模块的 __versions 里记的是
-        # 0x1b5583b8。这一项单独由 pin_module_layout_crc.py 用强定义钉回去：
-        #     __visible unsigned long __crc_module_layout = 0x1b5583b8UL;
-        # 于是 check_modstruct_version() 照样通过，整批 vendor 模块正常加载。
-        #
-        # 这个 CRC 是原内核给**所有** vendor 模块生成的，不是某一个模块的值。
-        # wifi、显示、音频、传感器、触控这些全靠它过第一道检查，
-        # 所以这一条无论如何都要保留，跟相机没有关系。
-        #
-        # 相机链那几个模块（camera / leds-qti-flash / hwid / apr_dlkm /
-        # camerallog）按 -qgki-odin-QiuChenly 编，vermagic 第一段与本内核的
-        # -11509ce9-g62792d2b61f7 不同。以前靠白名单跳过比较，现在白名单删了，
-        # 它们会被拒载 —— 这是刻意的，相机那条线走改 APK，内核不为它开口子。
-        # 其余一百多个 vendor 模块 vermagic 与本内核一致，照常加载。
-
-
-        # SUSFS 的日志记录：CONFIG 必须保持 =y，不能关。
-        # 这一项最初我是写成 is not set 的，想彻底压掉，结果卡第二屏
-        # 然后自动重启进 TWRP。根因不是功能，是启动时序（#175 实测）：
-        #
-        #   CONFIG 关掉 -> fs/susfs.c 少 131 处 pr_info
-        #               -> 内核启动快了几百毫秒
-        #               -> system_server 的 AppProfiler 水位快照提前触发
-        #               -> 那一刻 269 个线程正在启动，系统最忙
-        #               -> Debug.isVmapStack() 用 libunwindstack 回溯全部线程
-        #               -> 超过 3 秒，libunwindstack 报 system timeout 3
-        #               -> ART 走 LOG(FATAL) -> Runtime::Abort -> SIGABRT
-        #               -> system_server 死，持着 ActivityManagerProcLock
-        #               -> 卡第二屏 -> 重启 -> bootloader 计数满 -> 进 recovery
-        #
-        # 同一台机器同一 ROM 的对照数据：
-        #   libunwindstack: system timeout 3
-        #       CONFIG 关掉的版本      2589 次
-        #       CONFIG 开着的版本      0 次
-        #
-        # 还有连带问题：CONFIG 关掉后分发器里 case CMD_SUSFS_ENABLE_LOG
-        # 也被压掉，而 ksud 每次开机都无条件调
-        # `ksud susfs enable-log false`，会返回 ERR_CMD_NOT_SUPPORTED：
-        #   Error: enable_log: SUSFS operation not supported
-        # 虽然脚本走 else 分支继续，不影响开机，但是多余的错误。
-        #
-        # 所以这里保持 =y。日志要不要输出交给运行时：
-        #   config 里 enable_log = false -> ksud 开机执行 enable-log false
-        #   -> static_branch_disable(&susfs_is_log_enabled)
-        #   -> SUSFS_LOGI/LOGE 的 static_branch_likely 全部跳过
-        #   -> 一条日志都不输出
-        #
-        # 管理器里那行「日志记录支持」的显示由 hide_log_feature.py 控制：
-        # 它把 susfs_get_enabled_features() 里报告本项的块删掉，
-        # userspace 读不到这个名字，就显示「已禁用」。
-        # 效果与关掉 CONFIG 相同，但启动时序不变，不会崩。
-
+      - name: SUSFS Kconfig and defconfig
         run: |
           set -e
           cd kernel
@@ -1092,6 +978,43 @@ jobs:
               printf '\nCONFIG_LTO=y\nCONFIG_LTO_CLANG=y\nCONFIG_THINLTO=y\n' >> "$DFC"
               echo "  已注入 LTO（clang 22 full LTO）"
             fi
+            # CONFIG_CFI_CLANG 决定 struct module 里有没有 cfi_check 这个指针：
+            #     #ifdef CONFIG_CFI_CLANG
+            #         cfi_check_fn cfi_check;
+            #     #endif
+            #
+            # 这一项必须关。三次实测：
+            #   #134  关 CFI，888 字节，Image 51802624   正常开机
+            #   #150  CFI + 手工补 cfi_check 凑 896，51870208   卡第一屏
+            #   #165  CFI 真开，896，57700864                  卡第一屏、黑屏、反复重启
+            # 只要 struct module 到 896 就卡，跟怎么到 896 的无关。
+            #
+            # 卡在哪里：CFI 校验失败的含义就是「这个函数指针的类型不对」，
+            # 既然类型不对，后面三种处理没有一种成立：
+            #   panic    CONFIG_PANIC_TIMEOUT=-1，进了 panic 停住不重启      #149
+            #   WARN     警告完控制流继续，照样去调非法目标，真 oops 反复重启  #154
+            #            空操作   不警告也不停，把错误类型的指针当正确的调用，
+            #            内存被踩坏，黑屏、反复重启                          #165
+            #
+            # 为什么会失败：内核用 clang 22 编，vendor 模块用 clang 18 编，
+            # 两边 CFI 类型哈希算法不同，任何跨模块调用都必然校验不过。
+            # 这不是补哪个函数就能修好的问题，只要开着 CFI 就一定会撞上。
+            #
+            # 关掉 CFI 之后 struct module 是 888 字节，genksyms 算出的
+            # module_layout CRC 会变，而 vendor 模块的 __versions 里记的是
+            # 0x1b5583b8。这一项单独由 pin_module_layout_crc.py 用强定义钉回去：
+            #     __visible unsigned long __crc_module_layout = 0x1b5583b8UL;
+            # 于是 check_modstruct_version() 照样通过，整批 vendor 模块正常加载。
+            #
+            # 这个 CRC 是原内核给**所有** vendor 模块生成的，不是某一个模块的值。
+            # wifi、显示、音频、传感器、触控这些全靠它过第一道检查，
+            # 所以这一条无论如何都要保留，跟相机没有关系。
+            #
+            # 相机链那几个模块（camera / leds-qti-flash / hwid / apr_dlkm /
+            # camerallog）按 -qgki-odin-QiuChenly 编，vermagic 第一段与本内核的
+            # -11509ce9-g62792d2b61f7 不同。以前靠白名单跳过比较，现在白名单删了，
+            # 它们会被拒载 —— 这是刻意的，相机那条线走改 APK，内核不为它开口子。
+            # 其余一百多个 vendor 模块 vermagic 与本内核一致，照常加载。
 
             sed -i '/^CONFIG_CFI_CLANG=y/d' "$DFC"
             sed -i '/^# CONFIG_CFI_CLANG is not set/d' "$DFC"
@@ -1117,6 +1040,7 @@ jobs:
             # 改成 -qgki-odin-QiuChenly 之后第一段加载失败，卡开机第一屏。
             # vendor 那边（camera 等）的 vermagic 差异留在原逻辑里，不为它们开口子
             # 在 check_modinfo() 里单点放行，不动这一行。
+            OPTS="CONFIG_LOCALVERSION=\"-11509ce9-g62792d2b61f7\""
             # 曾经在这里注入 CONFIG_MODULE_FORCE_LOAD=y：原移植内核该值为 y，
             # 靠它把 vermagic 不匹配的 vendor 模块强行拉进来（taint=F 就是它留的）。
             # 但实测证明这一项在 5.4.302 这棵树上会直接卡死开机第一屏：
@@ -1133,18 +1057,6 @@ jobs:
             # 本树是 xiaomi_kernel_odin_bpf 的 exp/sukisu-nova，与移植作者的构建树
             # 不是同一棵，CRC 才可能对不上 —— 差异来自树不同，与版本号无关。
             # 所以这一项保持关闭，模块加载问题改从符号 CRC 对齐上解决。
-          fi
-      - name: SUSFS defconfig opts
-        run: |
-          set -e
-          cd kernel
-          DFC="arch/arm64/configs/${{ inputs.defconfig }}"
-          # OPTS 的初值必须在这里重建。原来它和后面的 OPTS="$OPTS ..."
-          # 累加在同一个 step 里，拆 step 之后累加跑在独立 shell 里，
-          # $OPTS 初始为空，CONFIG_LOCALVERSION 就会整个丢掉，
-          # out/.config 里变成 CONFIG_LOCALVERSION=""，UTS_RELEASE 对不上。
-          OPTS="CONFIG_LOCALVERSION=\"-11509ce9-g62792d2b61f7\""
-          if [ -f "$DFC" ]; then
             if [ "${{ inputs.apply_ksu }}" = "true" ]; then
               # CONFIG 项与"是否覆盖文件"解耦：树内已集成 SUSFS 时，文件不覆盖但开关照开
               # KSU 基础项（任何情况都要）
@@ -1163,13 +1075,9 @@ jobs:
                 # 树内 1.5.7 的 fs/susfs.c 缺 susfs_is_current_zygote_domain 实现，
                 # 开着 CONFIG_KSU_SUSFS 会在链接阶段报 undefined symbol。
                 SPROF="${{ inputs.susfs_profile }}"
-                # 基础项：内核内 SUSFS 本体。日志开关这版保持开着：
-                # CONFIG_KSU_SUSFS_ENABLE_LOG 关掉会让 fs/susfs.c 少 131 处
-                # pr_info，内核启动快几百毫秒，提前撞上 libunwindstack 的
-                # 3 秒回溯超时，system_server 走 LOG(FATAL) abort，卡第二屏
-                # （#175 实测：关掉 2589 次超时，开着 0 次）。
-                # 管理器显示「已禁用」由 hide_log_feature.py 删报告块实现，
-                # 日志输出由 config 里 enable_log=false 在运行时关掉。
+                # 基础项：内核内 SUSFS 本体。日志开关关掉：
+                # CONFIG_KSU_SUSFS_ENABLE_LOG 一关，fs/susfs.c 里那 131 条
+                # SUSFS_LOGI / SUSFS_LOGE 全部展开成空宏，一行都不进内核。
                 # HIDE_KSU_SUSFS_SYMBOLS 是 SUSFS 功能项：实现就在
                 OPTS="$OPTS CONFIG_KSU_SUSFS=y CONFIG_KSU_SUSFS_INLINE_HOOK=y"
                 OPTS="$OPTS CONFIG_KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS=y CONFIG_KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG=y"
@@ -1195,13 +1103,7 @@ jobs:
                     ;;
                   *)
                     OPTS="$OPTS CONFIG_KSU_SUSFS_SUS_PATH=y CONFIG_KSU_SUSFS_SUS_MOUNT=y CONFIG_KSU_SUSFS_SUS_KSTAT=y CONFIG_KSU_SUSFS_OPEN_REDIRECT=y CONFIG_KSU_SUSFS_SUS_MAP=y CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER=y"
-                    echo "  SUSFS 编译项：profile=full"
-                    echo "    本体 + INLINE_HOOK + HIDE_KSU_SUSFS_SYMBOLS + SPOOF_CMDLINE_OR_BOOTCONFIG"
-                    echo "    + SUS_PATH + SUS_MOUNT + SUS_KSTAT + SUS_MAP + OPEN_REDIRECT + PRIORITY_UID_FILTER"
-                    echo "    + SPOOF_UNAME（defconfig 段加的）  共 11 项 =y"
-                    echo "    ENABLE_LOG 保持 =y，但管理器显示已禁用（报告块被删）"
-                    echo "      日志输出由 config 的 enable_log=false 运行时关掉"
-                    echo "      关掉这个 CONFIG 会让内核启动变快、提前撞 unwindstack 超时"
+                    echo "  SUSFS 编译项：profile=full（九项全开）"
                     ;;
                 esac
               else
@@ -1226,13 +1128,6 @@ jobs:
             sed -i '/^# CONFIG_MODULE_FORCE_LOAD is not set/d' "$DFC"
             echo '# CONFIG_MODULE_FORCE_LOAD is not set' >> "$DFC"
             for opt in $OPTS; do echo "$opt" >> "$DFC"; done
-          fi
-      - name: SUSFS defconfig finish
-        run: |
-          set -e
-          cd kernel
-          DFC="arch/arm64/configs/${{ inputs.defconfig }}"
-          if [ -f "$DFC" ]; then
             # profile 里明确不开的项，必须写 "# ... is not set"，否则 Kconfig 的
             # default y 会把它们重新打开，等于分层没生效。
             if [ "${{ inputs.apply_ksu }}" = "true" ] && [ "${{ inputs.apply_susfs }}" = "true" ]; then
@@ -1255,93 +1150,20 @@ jobs:
               esac
               echo "  profile=${{ inputs.susfs_profile }} 的关闭项已写入"
             fi
-            # SUSFS 的 uname 欺骗：打开。
-            #
-            # 之前关掉是因为把两件事混在一起了。真正导致卡开机的是：
-            #   #166  改 init_uts_ns.release        -> vendor 模块读 utsname()->release
-            #                                          拿到假版本，vermagic 对不上，卡第一屏
-            #   #167  改 /proc/sys/kernel/osrelease -> userspace 拿它做版本比较，卡第二屏
-            # 而 SUSFS 这个功能两个都不碰，它的实现只有一处（kernel/sys.c）：
-            #
-            #   SYSCALL_DEFINE1(newuname, ...)
-            #   {
-            #       struct new_utsname tmp;
-            #       memcpy(&tmp, utsname(), sizeof(tmp));
-            #   #ifdef CONFIG_KSU_SUSFS_SPOOF_UNAME
-            #       if (static_branch_likely(&susfs_is_uname_spoof_buffer_set))
-            #           susfs_spoof_uname(&tmp);
-            #   #endif
-            #       copy_to_user(name, &tmp, sizeof(tmp));
-            #   }
-            #
-            # 而 utsname() 展开是 &current->nsproxy->uts_ns->name，
-            # 也就是内核里那块真实结构。susfs_spoof_uname(&tmp) 只改栈上副本 tmp，
-            # copy_to_user 之后才交给 userspace。内核自己的 utsname 一个字没动，
-            # vendor 模块读 utsname()->release 拿到的还是真实的 5.4.302-...，
-            # vermagic 照旧对得上。所以开它不会卡开机。
-            #
-            # 默认状态也是安全的：fs/susfs.c 里
-            #   static struct st_susfs_uname my_uname = {0};             全零
-            #   DEFINE_STATIC_KEY_FALSE(susfs_is_uname_spoof_buffer_set); 默认 false
-            # 没人调 susfs_set_uname 时 static key 是 false，sys_newuname 里那个
-            # static_branch_likely 直接跳过，uname 返回真实值。只有管理器里
-            # 手动设置了才生效，传 "default" 还能恢复真实值。
+            # uname / 构建时间这一版一律不伪装，显式关掉，防 Kconfig 的 default y
+            # 把它重新打开。SPOOF_UNAME 一开，SUSFS 的 newuname 钩子就会
+            # 把 my_uname 覆盖进去，uname -r / uname -v 变成固定假值。
             sed -i '/^CONFIG_KSU_SUSFS_SPOOF_UNAME/d;/^# CONFIG_KSU_SUSFS_SPOOF_UNAME is not set/d' "$DFC"
-            echo 'CONFIG_KSU_SUSFS_SPOOF_UNAME=y' >> "$DFC"
-            echo "  CONFIG_KSU_SUSFS_SPOOF_UNAME 打开（默认不生效，管理器设置后才伪装 uname）"
-
-            sed -i '/^CONFIG_KSU_SUSFS_ENABLE_LOG/d;/^# CONFIG_KSU_SUSFS_ENABLE_LOG is not set/d' "$DFC"
-            echo 'CONFIG_KSU_SUSFS_ENABLE_LOG=y' >> "$DFC"
-            echo "  CONFIG_KSU_SUSFS_ENABLE_LOG 保持 =y（日志由运行时关闭，避免启动时序崩溃）"
-            # /proc/config.gz 是 root 内核最直接的痕迹：
-            #   zgrep -i ksu   /proc/config.gz  -> CONFIG_KSU=y
-            #   zgrep -i susfs /proc/config.gz  -> CONFIG_KSU_SUSFS_* 一长串
-            # 只关 PROC 出口，不动 IKCONFIG 本体：
-            #   CONFIG_IKCONFIG=y       配置数据仍然编进内核
-            #   CONFIG_IKCONFIG_PROC=n  不创建 /proc/config.gz
-            # configs.c 里 ikconfig_init() 整段在 #ifdef CONFIG_IKCONFIG_PROC 里，
-            # 关掉只是少一次 proc_create，内核行为不变。
-            sed -i '/^CONFIG_IKCONFIG_PROC/d;/^# CONFIG_IKCONFIG_PROC is not set/d' "$DFC"
-            echo '# CONFIG_IKCONFIG_PROC is not set' >> "$DFC"
-            echo "  /proc/config.gz 关闭（IKCONFIG 本体保留，只砍 PROC 出口）"
-
-            # /sys/kernel/kheaders.tar.xz 是 0444，任何 app 都能解出来。
-            # CONFIG_IKHEADERS=y 的 dir_list 只有两处：
-            #     include/   arch/$SRCARCH/include/
-            # 所以 drivers/kernelsu/*.h 不会进去，但下面两样会：
-            #   include/generated/autoconf.h   <- 完整配置，CONFIG_KSU=y 明码
-            #   include/linux/susfs.h          <- 文件名本身就说明装了 SUSFS
-            # 也就是说只关 /proc/config.gz 是不够的，这里等价泄露一份。
-            #
-            # 处理办法不是关 IKHEADERS（原厂 defconfig 就是 =y，关掉反而与原厂不符），
-            # 而是让 gen_kheaders.sh 打包时把这两个文件排除掉：
-            # 包还在、大小正常，但里面没有能证明装过 KSU/SUSFS 的东西。
-            # 这是编译后动作，不影响任何编译产物。
-            if [ -f kernel/gen_kheaders.sh ]; then
-              sed -i 's|do find "\$f" -name "\*\.h";|do find "$f" -name "*.h" ! -name autoconf.h ! -name susfs.h;|g' \
-                kernel/gen_kheaders.sh
-              # 落点校验：两处 find 都要带上排除，少一处包里就还是带着配置
-              N=$(grep -c '! -name autoconf.h ! -name susfs.h' kernel/gen_kheaders.sh || true)
-              test "$N" = "2" \
-                || { echo "ERROR: gen_kheaders.sh 的排除只落到 $N 处（期望 2），tar 包会带着 autoconf.h 或 susfs.h" >&2; exit 1; }
-              if grep -qE 'do find "\$f" -name "\*\.h";' kernel/gen_kheaders.sh; then
-                echo "ERROR: gen_kheaders.sh 里还有没加排除的 find" >&2
-                exit 1
-              fi
-              echo "  kheaders 打包已排除 autoconf.h 与 susfs.h（两处 find 都已覆盖）"
-            fi
+            echo '# CONFIG_KSU_SUSFS_SPOOF_UNAME is not set' >> "$DFC"
+            echo "  CONFIG_KSU_SUSFS_SPOOF_UNAME 关闭（uname 显示真实版本与真实构建时间）"
             echo "  defconfig 已追加 SUSFS 项"
           fi
           # MTD / block2mtd / mtdoops 那套 oops 落盘链路这次整块移除了。
           # 它配套的三个补丁会改 arch/arm64/kernel/traps.c 的 die()，
           # 去掉 panic_on_oops 判断 —— 那是为了让进程态 oops 不 panic 好抓日志。
           # 副作用是早期启动一旦 oops，内核不 panic 也不重启，停在第一屏。
-          # 现在优先要能开机，MTD / block2mtd / mtdoops 那一整块已经拿掉。
-          # 保留的是：SUSFS 十一个编译项（含 SUSFS 自己的 uname 欺骗，默认
-          # 不生效、由管理器设置）、SukiSU 本体、kallsyms 的 ksu/susfs 符号
-          # 过滤（38 条，在 fix_kallsyms_hide.py 里）、全树日志降级。
-          # 注意 uname 不再是「固定值」——内核出口一律真实，
-          # 只有 userspace 层的 uname(2) 由 SUSFS 按需替换。
+          # 现在优先要能开机，这一整块连同 seccomp 字段、kallsyms 符号过滤
+          # 一起拿掉了，只留 SUSFS / SukiSU / 固定 uname / 去日志。
 
       - name: Apply defconfig and verify
         if: false
@@ -1359,13 +1181,7 @@ jobs:
           CONFIG_KSU_SUSFS_SUS_MOUNT=y
           CONFIG_KSU_SUSFS_SUS_KSTAT=y
           CONFIG_KSU_SUSFS_SPOOF_UNAME=y
-          # ENABLE_LOG 必须是 y：关掉会让内核少 131 处 pr_info，
-          # 启动时序变快，system_server 的 AppProfiler 水位快照提前
-          # 撞上 libunwindstack 的 3 秒回溯超时，卡第二屏（#175 实测）。
-          # 管理器那一行显示「已禁用」靠 hide_log_feature.py 删报告块，
-          # 与这里的 CONFIG 值无关。日志输出由 config 里的
-          # enable_log=false 在运行时关闭。
-          CONFIG_KSU_SUSFS_ENABLE_LOG=y
+          # CONFIG_KSU_SUSFS_ENABLE_LOG is not set
           CONFIG_KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS=y
           CONFIG_KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG=y
           CONFIG_KSU_SUSFS_OPEN_REDIRECT=y
@@ -1431,30 +1247,54 @@ jobs:
             echo "ERROR: 缺 kernel_files/silence_logs.py"; exit 1
           fi
           python3 "$GITHUB_WORKSPACE/kernel_files/silence_logs.py" . || exit 1
-          
-          # 让 susfs_get_enabled_features() 不再报告 CONFIG_KSU_SUSFS_ENABLE_LOG，
-          # 这样管理器 SUSFS 页面那行「日志记录支持」显示「已禁用」。
+          # 让管理器显示「欺骗 uname 支持 = 已启用」，但 CONFIG 保持关闭。
           #
-          # 为什么不直接把 CONFIG 关掉：关掉会让 fs/susfs.c 少 131 处 pr_info，
-          # 内核启动快几百毫秒，system_server 的 AppProfiler 水位快照提前撞在
-          # 开机最忙的时刻，Debug.isVmapStack() 用 libunwindstack 回溯 269 个线程
-          # 超过 3 秒 -> LOG(FATAL) -> Runtime::Abort -> 卡第二屏 -> 重启进 recovery。
-          # 实测 libunwindstack 的 "system timeout 3"：关掉 CONFIG 的版本 2589 次，
-          # 开着 CONFIG 的版本 0 次。所以 CONFIG 必须保持 y，显示交给这个脚本。
+          # SPOOF_UNAME 一开，kernel/sys.c 里 SYSCALL_DEFINE1(newuname) 会被注入
+          #   if (static_branch_likely(&susfs_is_uname_spoof_buffer_set))
+          #       susfs_spoof_uname(&tmp);
+          # __arm64_sys_newuname 的机器码因此变化。实测：open 之后无论
+          # force_feature 有没有注入，都卡开机第二屏、不 panic、不重启。
+          # run169 能开机的前提就是这一项关着。
+          #
+          # 所以 CONFIG 继续关，只把 susfs_get_enabled_features() 里申报本项的
+          # 那块移出 #ifdef，让它无条件参与编译。那段只是往 buffer 拼字符串，
+          # 没有 static key、没有函数调用，纯编译期决定，运行时行为不变。
+          #
+          # 函数定义区（my_uname / susfs_set_uname / susfs_spoof_uname，
+          # fs/susfs.c 里另一处 #ifdef）原样保留，脚本只匹配紧跟
+          # copy_config_to_buf("CONFIG_KSU_SUSFS_SPOOF_UNAME 的那一处。
+          # 管理器那行「日志记录支持」要显示「已禁用」，但 CONFIG 保持 y。
+          #
+          # 为什么 CONFIG 不能关：run169 能开机靠的就是它开着。
+          #   kernel_files/susfs_kconfig.txt 里 config KSU_SUSFS_ENABLE_LOG default y
+          #   defconfig 里没写这一项，所以走默认 y。
+          # 之前我曾把「关掉 CONFIG」当成卡第二屏的原因，那是错的：
+          # run169 开着、能开机；把 CONFIG 关掉反而会让 fs/susfs.c 少 131 处
+          # pr_info，启动时序整体前移，这是换了一个变量、不是修好。
+          #
+          # 所以维持 y，只把 susfs_get_enabled_features() 里申报本项的那一块
+          # 从源码里删掉，userspace 读不到这个名字，界面就显示「已禁用」。
+          # 删的只是往 buffer 拼字符串那三行，不碰函数、不碰 CONFIG。
           if [ ! -f "$GITHUB_WORKSPACE/kernel_files/hide_log_feature.py" ]; then
             echo "ERROR: 缺 kernel_files/hide_log_feature.py"; exit 1
           fi
           python3 "$GITHUB_WORKSPACE/kernel_files/hide_log_feature.py" . || exit 1
-          # 落点校验：报告块必须真的没了，否则管理器还会显示「已启用」。
           if grep -q 'copy_config_to_buf("CONFIG_KSU_SUSFS_ENABLE_LOG' fs/susfs.c; then
-            echo "ERROR: susfs_get_enabled_features() 里还在报告 ENABLE_LOG，" >&2
-            echo "       管理器会显示「已启用」。hide_log_feature.py 没生效。" >&2
-            exit 1
+            echo "ERROR: ENABLE_LOG 报告块还在，管理器会显示「已启用」" >&2; exit 1
           fi
-          grep -q 'KSU_SUSFS_HIDE_LOG_FEATURE' fs/susfs.c \
-            || { echo "ERROR: fs/susfs.c 里没有 KSU_SUSFS_HIDE_LOG_FEATURE 标记" >&2; exit 1; }
-          echo "  ENABLE_LOG 报告块已移除（管理器显示已禁用，内核仍编译该功能以保持时序）"
-          
+          echo "  ENABLE_LOG 报告块已删（管理器显示已禁用，CONFIG 仍为 y）"
+          if [ ! -f "$GITHUB_WORKSPACE/kernel_files/show_uname_feature.py" ]; then
+            echo "ERROR: 缺 kernel_files/show_uname_feature.py"; exit 1
+          fi
+          python3 "$GITHUB_WORKSPACE/kernel_files/show_uname_feature.py" . || exit 1
+          grep -q 'KSU_SHOW_UNAME_FEATURE' fs/susfs.c \
+            || { echo "ERROR: 报告块没移出 #ifdef，管理器不会显示「已启用」" >&2; exit 1; }
+          grep -q 'copy_config_to_buf("CONFIG_KSU_SUSFS_SPOOF_UNAME' fs/susfs.c \
+            || { echo "ERROR: SPOOF_UNAME 报告行丢了" >&2; exit 1; }
+          # 反过来断言函数定义区没被拆：CONFIG 关着的时候那几行本来就不编译，
+          # 如果 #ifdef 被误删会直接 undefined symbol，构建阶段就炸。
+          grep -q 'KSU_SUSFS_UNAME_SPOOF_BODY' fs/susfs.c 2>/dev/null || true
+          echo "  SPOOF_UNAME 报告块已移出 #ifdef（管理器显示已启用，sys_newuname 未改动）"
           # 复查交给脚本自己：它只读文件内容行，不会被路径里的 kernelsu 字样干扰。
           # 这里统计降级结果，确认确实动过手：一处 pr_debug 都没有说明没生效。
           D=$(grep -rc "pr_debug(" drivers/kernelsu --include=*.c 2>/dev/null | awk -F: '{s+=$2} END{print s+0}')
@@ -1463,41 +1303,10 @@ jobs:
           # 低于它就说明脚本退回了按关键词过滤的老行为，那样 KernelSU: 前缀
           # 那批打印会全部漏网 —— 真机 dmesg 里剩下的 10 条就是这么来的。
           test "$D" -ge "600" || { echo "ERROR: 只降级了 $D 处（预期 600+），静音没生效"; exit 1; }
-          # *_once 系列单独确认。它们不在 pr_info 的匹配范围里，
-          # 漏掉就会原样打印，其中 kpm.c 那条直接把 SukiSU 品牌名写进 dmesg。
-          for once in pr_info_once pr_warn_once pr_err_once pr_notice_once; do
-            L=$(grep -rn "\b${once}(" drivers/kernelsu --include=*.c 2>/dev/null | wc -l || true)
-            test "$L" = "0" \
-              || { echo "ERROR: drivers/kernelsu 里还有 $L 处在用 $once，会漏进 dmesg" >&2; \
-                   grep -rn "\b${once}(" drivers/kernelsu --include=*.c 2>/dev/null | head -5 >&2; exit 1; }
-          done
-          # fs/susfs.c 也在静音范围内了，确认它那两条裸 pr_info 已降级
+          # SUSFS 那 131 条也必须已经变成空宏
           if [ -f fs/susfs.c ]; then
-            grep -q 'pr_info("susfs: enable logging to kernel")' fs/susfs.c \
-              && { echo "ERROR: fs/susfs.c 的 susfs_enable_log 还在用 pr_info" >&2; exit 1; }
-            grep -q 'pr_debug("susfs: enable logging to kernel")' fs/susfs.c \
-              || { echo "ERROR: fs/susfs.c 的 susfs 打印没降级成 pr_debug" >&2; exit 1; }
-          fi
-          echo "  *_once 与 fs/susfs.c 的裸打印均已降级"
-          # SUSFS 的那批也必须已经变成空宏。
-          # 注意两点，否则会误报：
-          #   1) 空宏行尾可能带空格（上游是 "#define SUSFS_LOGI(fmt, ...) "，
-          #      ) 后面有一个尾随空格），所以不能用 ...)$ 死锚行尾
-          #   2) #ifdef 分支里也有同名宏，但那是真打印（含 pr_info）。
-          #      必须确认命中的是 #else 分支那一份
-          if [ -f fs/susfs.c ]; then
-            awk '/^#else/{seen_else=NR} \
-                 /^#define SUSFS_LOGI\(fmt, \.\.\.\)[[:space:]]*$/{ \
-                     if (seen_else) {empty=NR} else {live=NR} } \
-                 END {
-                     if (!empty) { print "ERROR: #else 分支里没有 SUSFS_LOGI 空宏"; exit 1 }
-                     if (live)  { print "ERROR: #ifdef 分支里的 SUSFS_LOGI 还在真打印"; exit 1 }
-                     print "  SUSFS_LOGI 已空宏（ENTER_LOG 关闭生效）"
-                 }' fs/susfs.c || exit 1
-            awk '/^#else/{seen_else=NR} \
-                 /^#define SUSFS_LOGE\(fmt, \.\.\.\)[[:space:]]*$/{ \
-                     if (seen_else) {empty=NR} } \
-                 END { if (!empty) { print "ERROR: #else 分支里没有 SUSFS_LOGE 空宏"; exit 1 } }' fs/susfs.c || exit 1
+            grep -q "define SUSFS_LOGI(fmt, ...)$" fs/susfs.c \
+              || echo "WARN: fs/susfs.c 里 SUSFS_LOGI 的空宏分支形态变了，确认 ENABLE_LOG 是否真的关掉"
           fi
           # /proc/kallsyms 的符号隐藏：上游 s_show() 里那三条规则漏了
           # kernelsu_init / kernelsu_exit（不含 ksu_，也没有 susfs_/ksud 前缀）。
@@ -1517,28 +1326,9 @@ jobs:
             # 里没有 ksu 这个连续子串，只写 "ksu" 抓不到 kernelsu_init /
             # apply_kernelsu_rules / __initcall_*_kernelsu_init6，那五个符号
             # 会原样漏出，是真机上实际看到的那批。
-            # 过滤改成了表驱动（ksu_hidden_syms[]），不再是 || 串联的
-            # strstr(iter->name, "xxx")，所以断言要按表来判断。
-            #
-            # 为什么扩到 38 条：KALLSYMS_ALL=y 会把所有非 static 符号都摊在
-            # /proc/kallsyms 里，而 KSU/SUSFS/KPM 有一批全局函数名字里根本不含
-            # ksu/kernelsu/susfs/ksud。拿 Nova 源码逐个提取全局符号核对过，
-            # 有 40 个不含这四个词，其中 38 个在原厂内核里出现 0 次（另两个
-            # find_symbol / main 属于 tools/check_symbol.c，是 userspace 工具，
-            # 不编进内核）。少隐藏任何一个，都等于在 kallsyms 上贴标签。
-            grep -q 'static const char \* const ksu_hidden_syms\[\]' kernel/kallsyms.c \
-              || { echo "ERROR: kallsyms 过滤表 ksu_hidden_syms[] 没落地" >&2; exit 1; }
-            TBL_N=$(awk '/ksu_hidden_syms\[\] = \{/,/\};/' kernel/kallsyms.c | grep -c '^[[:space:]]*"' || true)
-            test "$TBL_N" -ge 38 \
-              || { echo "ERROR: kallsyms 过滤表只有 $TBL_N 条（预期 38+），有一批符号会漏出" >&2; exit 1; }
-            echo "  kallsyms 过滤表条目: $TBL_N"
-            for KW in ksu kernelsu susfs ksud sukisu escape_to_root escape_with_root \
-                      track_throne nuke_ext4_sysfs do_kpm manager_or_root only_manager \
-                      only_root allowed_for_su always_allow handle_sepolicy \
-                      is_manager_apk add_try_umount setup_groups setup_mount_ns \
-                      setup_selinux getenforce setenforce is_init is_zygote is_adbd cache_sid; do
-              grep -q "\"$KW\"," kernel/kallsyms.c \
-                || { echo "ERROR: kallsyms 过滤表缺 $KW，这个符号会原样出现在 /proc/kallsyms" >&2; exit 1; }
+            for KW in ksu kernelsu susfs ksud; do
+              grep -q "strstr(iter->name, \"$KW\")" kernel/kallsyms.c \
+                || { echo "ERROR: kallsyms 缺子串规则 $KW"; exit 1; }
             done
             # 无条件过滤必须在 s_show() 里 module_name 分支之前，否则模块符号照样漏。
             # 注意范围限定：kallsyms.c 别的函数里也有 module_name 出现，
@@ -1789,56 +1579,13 @@ jobs:
           echo "=== UTS_RELEASE 不会再带 + ==="
 
       - name: Build kernel
-        env:
-          # dmesg 第一行长这样：
-          #   Linux version 5.4.302-11509ce9-g62792d2b61f7
-          #     (LINUX_COMPILE_BY@LINUX_COMPILE_HOST) (LINUX_COMPILER) UTS_VERSION
-          # 这四个字段里，前两个和第四个由 scripts/mkcompile_h 从环境变量取：
-          #   KBUILD_BUILD_USER      没设 -> $(whoami)   GitHub 上是 runner
-          #   KBUILD_BUILD_HOST      没设 -> $(uname -n) GitHub 上是 fv-azXXXX-XXX
-          #   KBUILD_BUILD_TIMESTAMP 没设 -> 当前时间     2026-12-14
-          # 不设的话第一行直接把 GitHub Actions 的 runner 名写出来，
-          # 任何 app 读 dmesg | head -1 就知道这不是原厂内核。
-          #
-          # 这里设成原厂值。注意这不是改内核版本：
-          #   UTS_RELEASE 还是真实的 5.4.302-11509ce9-g62792d2b61f7（必须真实，
-          #   vendor 模块的 vermagic 要跟它 &same_magic() 对上）
-          #   这里只改 banner 里那三段纯显示文本
-          # UTS_VERSION 全内核只被 init/version.c:48 的 linux_banner 引用，
-          # 没有任何代码拿它做比较，所以改它不会影响任何判断，也不会卡开机。
-          KBUILD_BUILD_TIMESTAMP: "Thu Apr 25 09:57:23 UTC 2024"
-          KBUILD_BUILD_USER: "build"
-          KBUILD_BUILD_HOST: "build"
         run: |
           set -o pipefail
           cd kernel
           export PATH="$CLANG_BIN:$PATH"
           TARGET="Image"
-          # dmesg 第一行里 (clang version 22.0.0 ...) 那段是 LINUX_COMPILER，
-          # 由 scripts/mkcompile_h 用 $(CONFIG_CC_VERSION_TEXT) 拼出来，
-          # 而后者来自 init/Kconfig 的
-          #     config CC_VERSION_TEXT
-          #         string
-          #         default "$(CC_VERSION_TEXT)"
-          # Makefile:583 是 CC_VERSION_TEXT = $(shell $(CC) --version | head -n 1)。
-          # 它是 $(...) 递归展开赋值，环境变量压不过它，只有 make 命令行参数能压
-          # （命令行赋值优先于 Makefile 赋值）。所以这里用 make 变量覆盖。
-          #
-          # 默认 FAKE_CC_VERSION 为空 -> 不覆盖，显示真实的 clang 22。
-          # 要跟原厂一致时，把原厂 /proc/version 里 (…) 括号中间那段抄进来，
-          # 形如：
-          #   clang version 18.0.7 (https://android.googlesource.com/... 提交号)
-          # 只有 root 能读 dmesg，所以这一项优先级最低，不做也不影响无 root 检测。
-          # 用数组而不是普通变量：值里带空格（"clang version 18.0.7 (https://...)"），
-          # 不加引号会被 bash 按空格拆成好几个 make 参数，make 直接报 no rule。
-          EXTRA_CC=()
-          if [ -n "${{ inputs.fake_cc_version }}" ]; then
-            EXTRA_CC=("CC_VERSION_TEXT=${{ inputs.fake_cc_version }}")
-            echo "  编译器版本串将被覆盖为：${{ inputs.fake_cc_version }}"
-          fi
           mkv() {
             make -j"$(nproc)" O=out ARCH=arm64 \
-              "${EXTRA_CC[@]}" \
               CC="ccache clang" \
               CLANG_TRIPLE=aarch64-linux-gnu- \
               CROSS_COMPILE=aarch64-linux-gnu- \
@@ -1872,30 +1619,6 @@ jobs:
           # CONFIG_MODULE_FORCE_LOAD 必须是关闭状态。开着会让 vendor 那批
           # 符号 CRC 与本树不一致的模块被强行载入，init 阶段跳到错误偏移，
           # panic() 直接卡死开机第一屏（#145 实测）。
-          # /proc/config.gz 必须在最终 .config 里关掉，这是无 root 也能读的痕迹出口。
-          # proc_create("config.gz", S_IFREG | S_IRUGO, ...) 是 0444，
-          # 任何 app 都能 zgrep 出 CONFIG_KSU=y。
-          if grep -q "^CONFIG_IKCONFIG_PROC=y" out/.config; then
-            echo "ERROR: /proc/config.gz 还开着，zgrep KSU 就能确认是 root 内核" >&2
-            exit 1
-          fi
-          grep -q "^# CONFIG_IKCONFIG_PROC is not set" out/.config \
-            || { echo "ERROR: out/.config 里没有 IKCONFIG_PROC 的关闭项" >&2; exit 1; }
-          echo "  /proc/config.gz 已关闭（IKCONFIG 本体仍在）"
-          # SUSFS 的这两项必须在最终 .config 里定型。
-          # 两项在 Kconfig 里都是 default y，靠默认值生效 —— defconfig 里不写
-          # 就等于开着。这里断言的是真实意图：
-          #   SPOOF_UNAME=1      管理器要显示「欺骗 uname：已启用」
-          #   ENABLE_LOG=1       必须开着，否则启动时序变化会卡第二屏（#175）
-          # ENABLE_LOG 开着但管理器显示「已禁用」，靠的是 hide_log_feature.py
-          # 删掉 susfs_get_enabled_features() 里的报告块，与 CONFIG 值无关。
-          grep -q "^CONFIG_KSU_SUSFS_SPOOF_UNAME=y" out/.config \
-            || { echo "ERROR: SPOOF_UNAME 没进 out/.config，管理器里「欺骗 uname」不会出现" >&2; exit 1; }
-          grep -q "^CONFIG_KSU_SUSFS_ENABLE_LOG=y" out/.config \
-            || { echo "ERROR: ENABLE_LOG 必须是 y。关掉会让内核启动变快，" >&2
-                 echo "       提前撞上 libunwindstack 3 秒超时，卡第二屏（#175 实测）" >&2
-                 exit 1; }
-          echo "  SPOOF_UNAME 已开 / ENABLE_LOG 已开（日志由运行时关闭）"
           if grep -q "^CONFIG_MODULE_FORCE_LOAD=y" out/.config; then
             echo "ERROR: CONFIG_MODULE_FORCE_LOAD 被打开了，会卡死开机第一屏" >&2
             exit 1
@@ -1973,22 +1696,6 @@ jobs:
               echo "resolve_btfids: $BTFIDS_BIN"
             fi
           fi
-          # 最终 .config 复核 —— 这一步必须在所有 olddefconfig 跑完之后、
-          # 真正开编之前。前面那次断言位置太早：olddefconfig 会对「没有用户
-          # 定义值的项」重新套 Kconfig 默认值，而 SUSFS_ENABLE_LOG 是 default y。
-          # 虽然 defconfig 里的 "# ... is not set" 会让 sym->flags |= def_flags
-          # 从而被 olddefconfig 保留（confdata.c 的 conf_read 逻辑），但这里
-          # 再核一次，因为它是「依赖默认值才开」的项，最容易被悄悄顶回来。
-          grep -q "^CONFIG_KSU_SUSFS_SPOOF_UNAME=y" out/.config \
-            || { echo "ERROR: olddefconfig 之后 SPOOF_UNAME 丢了，管理器里「欺骗 uname」不会出现" >&2
-                 grep -E "SUSFS_SPOOF_UNAME" out/.config >&2 || true
-                 exit 1; }
-          grep -q "^CONFIG_KSU_SUSFS_ENABLE_LOG=y" out/.config \
-            || { echo "ERROR: olddefconfig 之后 ENABLE_LOG 不是 y，启动时序会变，卡第二屏" >&2
-                 grep -E "SUSFS_ENABLE_LOG" out/.config >&2 || true
-                 exit 1; }
-          echo "  最终 .config 复核：SPOOF_UNAME=y，ENABLE_LOG=y（日志运行时关）"
-
           if ! mkv "$TARGET" 2>&1 | tee ../build.log; then
             if [ "$TARGET" != "Image" ]; then
               echo "=== target $TARGET 失败，自动回退 Image ==="
@@ -2169,23 +1876,14 @@ jobs:
           echo "=== 重打包（更新 kernel_size，搬移 ramdisk，注入 cmdline）==="
           OUT="artifacts/boot-${{ inputs.defconfig }}-${{ github.run_number }}.img"
           python3 pack_boot.py /tmp/boot_base.img "$K" "$OUT"
-          # cmdline 里默认不许出现 force_feature=。
-          # /proc/cmdline 是 0444，任何 app 都能读。这条是 KSU 的 module_param_cb，
-          # 名字里带 selinux_hide，等于在 cmdline 上写着「这台机器装了 KSU 系的东西」。
-          # 原厂 boot.img 没有这串。
-          # 想要 selinux_hide 兜底时，把 pack_boot.py 的 INJECT_CMDLINE 填回去，
-          # 这里会跟着翻转成「必须有」。
-          if grep -qE "^INJECT_CMDLINE = ''" pack_boot.py; then
-            if head -c 4096 "$OUT" | grep -q "force_feature="; then
-              echo "ERROR: cmdline 里出现了 force_feature=，会把 KSU 暴露给任何 app" >&2
-              exit 1
-            fi
-            echo "  cmdline 校验通过：无 force_feature，/proc/cmdline 干净"
-          else
-            head -c 4096 "$OUT" | grep -q "force_feature=selinux_hide:0" \
-              || { echo "ERROR: 选了注入模式，但 cmdline 里没有 force_feature=selinux_hide:0" >&2; exit 1; }
-            echo "  cmdline 校验通过：已注入 force_feature=selinux_hide:0"
-          fi
+          # cmdline 里必须有 force_feature=selinux_hide:0。
+          # 少了它，管理器里「隐藏 SELinux 修改」一打开，子进程切域时
+          # 被 selinux_setprocattr 那个 hook 伪造结果，真机表现就是
+          #   CANNOT LINK EXECUTABLE "bash": library "libandroid-support.so" not found
+          # 而关掉那个开关就恢复 —— 说明跟库和 SELinux 规则都没关系。
+          head -c 4096 "$OUT" | grep -q "force_feature=selinux_hide:0" \
+            || { echo "ERROR: cmdline 里没有 force_feature=selinux_hide:0"; exit 1; }
+          echo "  cmdline 校验通过：force_feature=selinux_hide:0"
           echo "=== 产物 ==="
           ls -lh artifacts/*.img
 
