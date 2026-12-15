@@ -1117,7 +1117,6 @@ jobs:
             # 改成 -qgki-odin-QiuChenly 之后第一段加载失败，卡开机第一屏。
             # vendor 那边（camera 等）的 vermagic 差异留在原逻辑里，不为它们开口子
             # 在 check_modinfo() 里单点放行，不动这一行。
-            OPTS="CONFIG_LOCALVERSION=\"-11509ce9-g62792d2b61f7\""
             # 曾经在这里注入 CONFIG_MODULE_FORCE_LOAD=y：原移植内核该值为 y，
             # 靠它把 vermagic 不匹配的 vendor 模块强行拉进来（taint=F 就是它留的）。
             # 但实测证明这一项在 5.4.302 这棵树上会直接卡死开机第一屏：
@@ -1140,6 +1139,11 @@ jobs:
           set -e
           cd kernel
           DFC="arch/arm64/configs/${{ inputs.defconfig }}"
+          # OPTS 的初值必须在这里重建。原来它和后面的 OPTS="$OPTS ..."
+          # 累加在同一个 step 里，拆 step 之后累加跑在独立 shell 里，
+          # $OPTS 初始为空，CONFIG_LOCALVERSION 就会整个丢掉，
+          # out/.config 里变成 CONFIG_LOCALVERSION=""，UTS_RELEASE 对不上。
+          OPTS="CONFIG_LOCALVERSION=\"-11509ce9-g62792d2b61f7\""
           if [ -f "$DFC" ]; then
             if [ "${{ inputs.apply_ksu }}" = "true" ]; then
               # CONFIG 项与"是否覆盖文件"解耦：树内已集成 SUSFS 时，文件不覆盖但开关照开
