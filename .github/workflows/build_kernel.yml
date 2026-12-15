@@ -732,34 +732,23 @@ jobs:
               exit 1
             fi
             echo "  selinux_hide setxattr 放行已就位（$A2 < $B2）"
-            # access 这处原本对任何来源都按 backup_sepolicy 算 allowed，答出来的结果
-            # 与运行时策略不一致。普通 app 用它判断「我能不能 exec 某文件」就会踩空。
+            # access 这处不装任何补丁，保持 Nova 原版语义：
+            #   my_access_write 只对 KSU 自己的域按 backup_sepolicy 算 allowed，
+            #   其余来源照常交回原厂 sel_write_access。
             #
-            # 上一版只对 KSU 自己的域伪造、其余回退原厂，仍然不够。真机实证：
-            #   echo "u:r:untrusted_app_27:s0 u:object_r:app_data_file:s0 file" \
-            #       > /sys/fs/selinux/access
-            #   -> bash: echo: write error: Invalid argument   (EINVAL)
-            #   读回来是空。
-            # 因为回退之前先跑了 sscanf(buf, "%s %s %hu", ...)，%s 会把 buf 里每个
-            # token 后面的空格原地写成 '\0'。等判定不属于 KSU 域、goto out 回退时，
-            # buf 已被拆成三段；原厂 sel_write_access 再 sscanf 只能解出 1 个字段，
-            # 当场返回 -EINVAL。
-            # libselinux 的 selinux_check_access() 收到 EINVAL 判定查询失败，调用方
-            # 据此认为不能 exec —— MT 终端 exec("bash"): Permission denied。
-            # 整条链不产生 avc，dmesg 干净，所以容易被误判成内核或 SUSFS 的问题。
+            # 曾经加过 fix_selinux_hide_access_passthrough.py（整条无条件放行），
+            # 理由是「sscanf(buf, "%s %s %hu") 会把 buf 里的空格写成 \0，
+            # 回退后原厂再 sscanf 只能解出 1 个字段，返回 -EINVAL」。
+            # 这个判断已被证伪：%s 只读源串，不改写 buf。
+            # 实测 access 写入 rc=0 成功，读回空是 simple_transaction 的正常行为
+            # （数据挂在 file->private_data 上，close 即释放，新 open 必然读空）。
             #
-            # 处置：跟 context 一样整条放行。在变量声明之后无条件把 buf 原封不动
-            # 交回原始实现，不做 sscanf、不查 backup_sepolicy、不按域名分流。
-            python3 "$KF/fix_selinux_hide_access_passthrough.py" . || exit 1
-            grep -q "KSU_SELINUX_HIDE_ACCESS_PASSTHROUGH" drivers/kernelsu/feature/selinux_hide.c \
-              || { echo "ERROR: access 整条放行没插进去"; exit 1; }
-            A5=$(grep -n "KSU_SELINUX_HIDE_ACCESS_PASSTHROUGH" drivers/kernelsu/feature/selinux_hide.c | cut -d: -f1)
-            B5=$(grep -n 'sscanf(buf, "%s %s %hu"' drivers/kernelsu/feature/selinux_hide.c | cut -d: -f1)
-            if [ -z "$A5" ] || [ -z "$B5" ] || [ "$A5" -ge "$B5" ]; then
-              echo "ERROR: access 无条件回退位置不对 (A5=$A5 B5=$B5)，sscanf 仍会把 buf 拆坏" >&2
-              exit 1
-            fi
-            echo "  selinux_hide access 整条放行已就位（$A5 < $B5，sscanf 不可达）"
+            # MT 终端 exec("bash"): Permission denied 的真实原因是 su 走
+            # KSU_NS_INDIVIDUAL 执行 unshare(CLONE_NEWNS)，复制的是 MT 进程那份
+            # 被 Android 沙箱裁剪过的挂载表，/data/data 里看不到 bin.mt.plus。
+            # su -M 切到 PID 1 的 namespace 后 bash 立即可用，与 access 无关。
+            #
+            # 所以这一块留空，不再引入额外补丁。
             # su 启动后要 setexeccon("u:r:su:s0")，而 setexeccon 之前 libselinux
             # 会先往 /sys/fs/selinux/context 写一次做预校验，拿回规范化结果。
             # 旧实现用 backup_sepolicy 解析再把 sid 转回字符串，结果和运行时策略
