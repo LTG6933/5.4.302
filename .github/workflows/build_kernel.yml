@@ -618,8 +618,11 @@ jobs:
             test "$(grep -c 'case CMD_SUSFS_SET_UNAME' drivers/kernelsu/hook/syscall_event_bridge.c)" = "2" \
               || { echo "ERROR: SET_UNAME 分支数不是 2（prctl 与 reboot 各一处）" >&2; exit 1; }
             # 所有 SUSFS 分发 case 都必须各自落在对应的 CONFIG_KSU_SUSFS_* 块内。
-            # 本项目明确关掉了 CONFIG_KSU_SUSFS_ENABLE_LOG，susfs_enable_log()
-            # 不编译，调用它的那两处一旦没有保护就是 undefined symbol。
+            # CONFIG_KSU_SUSFS_ENABLE_LOG 这版是 =y（关掉会动启动时序，
+            # 卡第二屏，#175），susfs_enable_log() 有编译，调用它的两处
+            # 本不会断。但保护仍然留着：一是这套 guard 覆盖全部 13 个 case，
+            # ENABLE_LOG 只是其中一项，删了它就少检一项；二是以后真要关掉
+            # 这个 CONFIG 时，保护已经就位，不用再改一遍。
             #
             # 这里用 check_spoof_guard.py 而不是 awk：行号配对的 awk 写法在
             # 遇到不相关的 #endif 时会把更早的 ifdef 行号当成配对，误报通过。
@@ -1101,9 +1104,13 @@ jobs:
                 # 树内 1.5.7 的 fs/susfs.c 缺 susfs_is_current_zygote_domain 实现，
                 # 开着 CONFIG_KSU_SUSFS 会在链接阶段报 undefined symbol。
                 SPROF="${{ inputs.susfs_profile }}"
-                # 基础项：内核内 SUSFS 本体。日志开关关掉：
-                # CONFIG_KSU_SUSFS_ENABLE_LOG 一关，fs/susfs.c 里那 131 条
-                # SUSFS_LOGI / SUSFS_LOGE 全部展开成空宏，一行都不进内核。
+                # 基础项：内核内 SUSFS 本体。日志开关这版保持开着：
+                # CONFIG_KSU_SUSFS_ENABLE_LOG 关掉会让 fs/susfs.c 少 131 处
+                # pr_info，内核启动快几百毫秒，提前撞上 libunwindstack 的
+                # 3 秒回溯超时，system_server 走 LOG(FATAL) abort，卡第二屏
+                # （#175 实测：关掉 2589 次超时，开着 0 次）。
+                # 管理器显示「已禁用」由 hide_log_feature.py 删报告块实现，
+                # 日志输出由 config 里 enable_log=false 在运行时关掉。
                 # HIDE_KSU_SUSFS_SYMBOLS 是 SUSFS 功能项：实现就在
                 OPTS="$OPTS CONFIG_KSU_SUSFS=y CONFIG_KSU_SUSFS_INLINE_HOOK=y"
                 OPTS="$OPTS CONFIG_KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS=y CONFIG_KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG=y"
@@ -1133,7 +1140,9 @@ jobs:
                     echo "    本体 + INLINE_HOOK + HIDE_KSU_SUSFS_SYMBOLS + SPOOF_CMDLINE_OR_BOOTCONFIG"
                     echo "    + SUS_PATH + SUS_MOUNT + SUS_KSTAT + SUS_MAP + OPEN_REDIRECT + PRIORITY_UID_FILTER"
                     echo "    + SPOOF_UNAME（defconfig 段加的）  共 11 项 =y"
-                    echo "    ENABLE_LOG 单独压成 is not set，日志记录支持不进内核"
+                    echo "    ENABLE_LOG 保持 =y，但管理器显示已禁用（报告块被删）"
+                    echo "      日志输出由 config 的 enable_log=false 运行时关掉"
+                    echo "      关掉这个 CONFIG 会让内核启动变快、提前撞 unwindstack 超时"
                     ;;
                 esac
               else
@@ -1215,22 +1224,44 @@ jobs:
             echo 'CONFIG_KSU_SUSFS_SPOOF_UNAME=y' >> "$DFC"
             echo "  CONFIG_KSU_SUSFS_SPOOF_UNAME 打开（默认不生效，管理器设置后才伪装 uname）"
 
-            # SUSFS 的日志记录：完全关掉。
-            # 这一项在 Kconfig 里是 default y，OPTS 里不写它就会自动打开，
-            # 管理器里那行「日志记录支持」就是这么显示成已启用的。必须显式压住。
+            # SUSFS 的日志记录：CONFIG 必须保持 =y，不能关。
+            # 这一项最初我是写成 is not set 的，想彻底压掉，结果卡第二屏
+            # 然后自动重启进 TWRP。根因不是功能，是启动时序（#175 实测）：
             #
-            # 关掉之后 fs/susfs.c 里：
-            #   SUSFS_LOGI / SUSFS_LOGE 走 #else 空宏，一条都不进内核
-            #   susfs_enable_log() 整个函数在 #ifdef 内，不编译
-            #   susfs_get_enabled_features() 不再报告这一项，管理器显示已禁用
+            #   CONFIG 关掉 -> fs/susfs.c 少 131 处 pr_info
+            #               -> 内核启动快了几百毫秒
+            #               -> system_server 的 AppProfiler 水位快照提前触发
+            #               -> 那一刻 269 个线程正在启动，系统最忙
+            #               -> Debug.isVmapStack() 用 libunwindstack 回溯全部线程
+            #               -> 超过 3 秒，libunwindstack 报 system timeout 3
+            #               -> ART 走 LOG(FATAL) -> Runtime::Abort -> SIGABRT
+            #               -> system_server 死，持着 ActivityManagerProcLock
+            #               -> 卡第二屏 -> 重启 -> bootloader 计数满 -> 进 recovery
             #
-            # 注意 susfs_enable_log() 不编译之后，分发器里调用它的地方会
-            # undefined symbol。fix_susfs_prctl_dispatch.py 与
-            # fix_susfs_reboot_magic.py 注入的 case 分支已经各自包在同一
-            # #ifdef 里，两处都有保护，所以链接不会断。
+            # 同一台机器同一 ROM 的对照数据：
+            #   libunwindstack: system timeout 3
+            #       CONFIG 关掉的版本      2589 次
+            #       CONFIG 开着的版本      0 次
+            #
+            # 还有连带问题：CONFIG 关掉后分发器里 case CMD_SUSFS_ENABLE_LOG
+            # 也被压掉，而 ksud 每次开机都无条件调
+            # `ksud susfs enable-log false`，会返回 ERR_CMD_NOT_SUPPORTED：
+            #   Error: enable_log: SUSFS operation not supported
+            # 虽然脚本走 else 分支继续，不影响开机，但是多余的错误。
+            #
+            # 所以这里保持 =y。日志要不要输出交给运行时：
+            #   config 里 enable_log = false -> ksud 开机执行 enable-log false
+            #   -> static_branch_disable(&susfs_is_log_enabled)
+            #   -> SUSFS_LOGI/LOGE 的 static_branch_likely 全部跳过
+            #   -> 一条日志都不输出
+            #
+            # 管理器里那行「日志记录支持」的显示由 hide_log_feature.py 控制：
+            # 它把 susfs_get_enabled_features() 里报告本项的块删掉，
+            # userspace 读不到这个名字，就显示「已禁用」。
+            # 效果与关掉 CONFIG 相同，但启动时序不变，不会崩。
             sed -i '/^CONFIG_KSU_SUSFS_ENABLE_LOG/d;/^# CONFIG_KSU_SUSFS_ENABLE_LOG is not set/d' "$DFC"
-            echo '# CONFIG_KSU_SUSFS_ENABLE_LOG is not set' >> "$DFC"
-            echo "  CONFIG_KSU_SUSFS_ENABLE_LOG 关闭（日志记录支持不再编进内核）"
+            echo 'CONFIG_KSU_SUSFS_ENABLE_LOG=y' >> "$DFC"
+            echo "  CONFIG_KSU_SUSFS_ENABLE_LOG 保持 =y（日志由运行时关闭，避免启动时序崩溃）"
             # /proc/config.gz 是 root 内核最直接的痕迹：
             #   zgrep -i ksu   /proc/config.gz  -> CONFIG_KSU=y
             #   zgrep -i susfs /proc/config.gz  -> CONFIG_KSU_SUSFS_* 一长串
@@ -1297,7 +1328,13 @@ jobs:
           CONFIG_KSU_SUSFS_SUS_MOUNT=y
           CONFIG_KSU_SUSFS_SUS_KSTAT=y
           CONFIG_KSU_SUSFS_SPOOF_UNAME=y
-          # CONFIG_KSU_SUSFS_ENABLE_LOG is not set
+          # ENABLE_LOG 必须是 y：关掉会让内核少 131 处 pr_info，
+          # 启动时序变快，system_server 的 AppProfiler 水位快照提前
+          # 撞上 libunwindstack 的 3 秒回溯超时，卡第二屏（#175 实测）。
+          # 管理器那一行显示「已禁用」靠 hide_log_feature.py 删报告块，
+          # 与这里的 CONFIG 值无关。日志输出由 config 里的
+          # enable_log=false 在运行时关闭。
+          CONFIG_KSU_SUSFS_ENABLE_LOG=y
           CONFIG_KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS=y
           CONFIG_KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG=y
           CONFIG_KSU_SUSFS_OPEN_REDIRECT=y
@@ -1363,6 +1400,30 @@ jobs:
             echo "ERROR: 缺 kernel_files/silence_logs.py"; exit 1
           fi
           python3 "$GITHUB_WORKSPACE/kernel_files/silence_logs.py" . || exit 1
+          
+          # 让 susfs_get_enabled_features() 不再报告 CONFIG_KSU_SUSFS_ENABLE_LOG，
+          # 这样管理器 SUSFS 页面那行「日志记录支持」显示「已禁用」。
+          #
+          # 为什么不直接把 CONFIG 关掉：关掉会让 fs/susfs.c 少 131 处 pr_info，
+          # 内核启动快几百毫秒，system_server 的 AppProfiler 水位快照提前撞在
+          # 开机最忙的时刻，Debug.isVmapStack() 用 libunwindstack 回溯 269 个线程
+          # 超过 3 秒 -> LOG(FATAL) -> Runtime::Abort -> 卡第二屏 -> 重启进 recovery。
+          # 实测 libunwindstack 的 "system timeout 3"：关掉 CONFIG 的版本 2589 次，
+          # 开着 CONFIG 的版本 0 次。所以 CONFIG 必须保持 y，显示交给这个脚本。
+          if [ ! -f "$GITHUB_WORKSPACE/kernel_files/hide_log_feature.py" ]; then
+            echo "ERROR: 缺 kernel_files/hide_log_feature.py"; exit 1
+          fi
+          python3 "$GITHUB_WORKSPACE/kernel_files/hide_log_feature.py" . || exit 1
+          # 落点校验：报告块必须真的没了，否则管理器还会显示「已启用」。
+          if grep -q 'copy_config_to_buf("CONFIG_KSU_SUSFS_ENABLE_LOG' fs/susfs.c; then
+            echo "ERROR: susfs_get_enabled_features() 里还在报告 ENABLE_LOG，" >&2
+            echo "       管理器会显示「已启用」。hide_log_feature.py 没生效。" >&2
+            exit 1
+          fi
+          grep -q 'KSU_SUSFS_HIDE_LOG_FEATURE' fs/susfs.c \
+            || { echo "ERROR: fs/susfs.c 里没有 KSU_SUSFS_HIDE_LOG_FEATURE 标记" >&2; exit 1; }
+          echo "  ENABLE_LOG 报告块已移除（管理器显示已禁用，内核仍编译该功能以保持时序）"
+          
           # 复查交给脚本自己：它只读文件内容行，不会被路径里的 kernelsu 字样干扰。
           # 这里统计降级结果，确认确实动过手：一处 pr_debug 都没有说明没生效。
           D=$(grep -rc "pr_debug(" drivers/kernelsu --include=*.c 2>/dev/null | awk -F: '{s+=$2} END{print s+0}')
@@ -1791,22 +1852,19 @@ jobs:
             || { echo "ERROR: out/.config 里没有 IKCONFIG_PROC 的关闭项" >&2; exit 1; }
           echo "  /proc/config.gz 已关闭（IKCONFIG 本体仍在）"
           # SUSFS 的这两项必须在最终 .config 里定型。
-          # 它们两个在 Kconfig 里都是 default y，靠默认值生效 —— 也就是说
-          # defconfig 里不写就等于开着。ENABLE_LOG 之前显示「已启用」就是
-          # 这么来的，源码里搜不到任何地方设过它。
-          # 现在 defconfig 段显式写了 =y / is not set，但这里再断言一次：
-          # 万一以后 sed 顺序被调换、或者 Kconfig 依赖链变化把值顶回来，
-          # 构建阶段就拦下来，不留到刷机之后由你自己在管理器里发现。
+          # 两项在 Kconfig 里都是 default y，靠默认值生效 —— defconfig 里不写
+          # 就等于开着。这里断言的是真实意图：
+          #   SPOOF_UNAME=1      管理器要显示「欺骗 uname：已启用」
+          #   ENABLE_LOG=1       必须开着，否则启动时序变化会卡第二屏（#175）
+          # ENABLE_LOG 开着但管理器显示「已禁用」，靠的是 hide_log_feature.py
+          # 删掉 susfs_get_enabled_features() 里的报告块，与 CONFIG 值无关。
           grep -q "^CONFIG_KSU_SUSFS_SPOOF_UNAME=y" out/.config \
             || { echo "ERROR: SPOOF_UNAME 没进 out/.config，管理器里「欺骗 uname」不会出现" >&2; exit 1; }
-          if grep -q "^CONFIG_KSU_SUSFS_ENABLE_LOG=y" out/.config; then
-            echo "ERROR: ENABLE_LOG 仍是开的，日志记录支持没关掉" >&2
-            grep -E "SUSFS_ENABLE_LOG" out/.config >&2
-            exit 1
-          fi
-          grep -q "^# CONFIG_KSU_SUSFS_ENABLE_LOG is not set" out/.config \
-            || { echo "ERROR: out/.config 里没有 ENABLE_LOG 的关闭项" >&2; exit 1; }
-          echo "  SPOOF_UNAME 已开 / ENABLE_LOG 已关"
+          grep -q "^CONFIG_KSU_SUSFS_ENABLE_LOG=y" out/.config \
+            || { echo "ERROR: ENABLE_LOG 必须是 y。关掉会让内核启动变快，" >&2
+                 echo "       提前撞上 libunwindstack 3 秒超时，卡第二屏（#175 实测）" >&2
+                 exit 1; }
+          echo "  SPOOF_UNAME 已开 / ENABLE_LOG 已开（日志由运行时关闭）"
           if grep -q "^CONFIG_MODULE_FORCE_LOAD=y" out/.config; then
             echo "ERROR: CONFIG_MODULE_FORCE_LOAD 被打开了，会卡死开机第一屏" >&2
             exit 1
@@ -1894,14 +1952,11 @@ jobs:
             || { echo "ERROR: olddefconfig 之后 SPOOF_UNAME 丢了，管理器里「欺骗 uname」不会出现" >&2
                  grep -E "SUSFS_SPOOF_UNAME" out/.config >&2 || true
                  exit 1; }
-          if grep -q "^CONFIG_KSU_SUSFS_ENABLE_LOG=y" out/.config; then
-            echo "ERROR: olddefconfig 之后 ENABLE_LOG 又变回 y，日志记录会被编进内核" >&2
-            grep -E "SUSFS_ENABLE_LOG" out/.config >&2
-            exit 1
-          fi
-          grep -q "^# CONFIG_KSU_SUSFS_ENABLE_LOG is not set" out/.config \
-            || { echo "ERROR: olddefconfig 之后 ENABLE_LOG 的关闭项没了" >&2 exit 1; }
-          echo "  最终 .config 复核：SPOOF_UNAME=y，ENABLE_LOG 关闭"
+          grep -q "^CONFIG_KSU_SUSFS_ENABLE_LOG=y" out/.config \
+            || { echo "ERROR: olddefconfig 之后 ENABLE_LOG 不是 y，启动时序会变，卡第二屏" >&2
+                 grep -E "SUSFS_ENABLE_LOG" out/.config >&2 || true
+                 exit 1; }
+          echo "  最终 .config 复核：SPOOF_UNAME=y，ENABLE_LOG=y（日志运行时关）"
 
           if ! mkv "$TARGET" 2>&1 | tee ../build.log; then
             if [ "$TARGET" != "Image" ]; then
