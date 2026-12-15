@@ -581,22 +581,34 @@ jobs:
             # 正确落点是 newuname 的系统调用钩子，进程上下文里 copy_from_user、
             # copy_to_user 允许睡眠；而 susfs_spoof_uname() 内部只有
             # read_seqbegin/read_seqretry，纯自旋，两层都安全。
-            # uname / 构建时间这一版不伪装，newuname 钩子整段不装。
-            # CONFIG_KSU_SUSFS_SPOOF_UNAME 已经在 defconfig 里关掉，
-            # fs/susfs.c 里 my_uname 相关代码和 susfs_spoof_uname() 都在
-            # #ifdef CONFIG_KSU_SUSFS_SPOOF_UNAME 里，跟着一起不编译。
-            # 反向断言：确认钩子和注册都没被装进去。
-            if grep -q "KSU_SUSFS_UNAME_SPOOF_HOOK" drivers/kernelsu/hook/syscall_event_bridge.c; then
-              echo "ERROR: newuname 钩子还在，uname 会被伪装" >&2
-              exit 1
-            fi
-            if grep -q "ksu_register_syscall_hook(__NR_uname" drivers/kernelsu/core/init.c; then
-              echo "ERROR: newuname 钩子还注册着，去掉它" >&2
-              exit 1
-            fi
-            echo "  newuname 钩子未安装，uname -r / uname -v 走内核原值"
+            # uname / 构建时间伪装：恢复这一功能。
+            #
+            # 必须用 syscall hook 落点，绝不能在 reboot/prctl 的 kprobe 里
+            # 调 ksu_set_spoof_version()（它内部 down_write(&uts_sem) 会睡眠，
+            # kprobe 上下文里必然 scheduling while atomic -> panic -> bootloop）。
+            # fix_susfs_uname_spoof.py 走的是 __NR_uname 钩子：先跑原始实现，
+            # 再 copy_from_user 取回 new_utsname，用 susfs_spoof_uname()
+            # 原地改写 release/version 后写回。这条路径在进程上下文，
+            # 允许睡眠；susfs_spoof_uname() 内部只有 read_seqbegin/seqretry。
+            #
+            # 前提是 CONFIG_KSU_SUSFS_SPOOF_UNAME=y（defconfig 那步已打开），
+            # 否则 susfs_set_uname / susfs_spoof_uname 不编译，链接失败。
+            python3 "$KF/fix_susfs_uname_spoof.py" . || exit 1
+            grep -q "KSU_SUSFS_UNAME_SPOOF_HOOK" drivers/kernelsu/hook/syscall_event_bridge.c \
+              || { echo "ERROR: newuname 钩子没装上，uname 不会被伪装" >&2; exit 1; }
+            grep -q "ksu_hook_susfs_newuname" drivers/kernelsu/hook/syscall_event_bridge.h \
+              || { echo "ERROR: 钩子声明没进 bridge.h" >&2; exit 1; }
+            grep -q "ksu_register_syscall_hook(__NR_uname" drivers/kernelsu/core/init.c \
+              || { echo "ERROR: newuname 钩子没注册" >&2; exit 1; }
+            # 静态分支保护必须存在：my_uname 初值全零，开机早期 set-uname 还没跑，
+            # 少了这层判断会把 uname -r 清成空串。
+            grep -q "static_key_enabled(&susfs_is_uname_spoof_buffer_set.key)" \
+              drivers/kernelsu/hook/syscall_event_bridge.c \
+              || { echo "ERROR: 钩子缺 static_key 保护，开机早期 uname 会变空串" >&2; exit 1; }
+            # 绝不允许回退到 kprobe 里 down_write 的写法
             ! grep -q "ksu_set_spoof_version(__rel" drivers/kernelsu/hook/syscall_event_bridge.c \
               || { echo "ERROR: 仍然存在 kprobe 里调 ksu_set_spoof_version 的写法，会 bootloop"; exit 1; }
+            echo "  newuname 钩子已装：uname -r / uname -v 可被 SUSFS 伪装"
             # SET_UNAME 分支有两处，分属两个分发器：
             #   ksu_hook_susfs_prctl()   由 fix_susfs_prctl_dispatch.py 注入
             #   susfs_dispatch_cmd()     由 fix_susfs_reboot_magic.py 注入
@@ -721,20 +733,33 @@ jobs:
             fi
             echo "  selinux_hide setxattr 放行已就位（$A2 < $B2）"
             # access 这处原本对任何来源都按 backup_sepolicy 算 allowed，答出来的结果
-            # 与运行时策略不一致。普通 app 用它判断「我能不能 exec 某文件」就会踩空：
-            # 以为能，实际被拒，报 error=13。典型现场是 app 私有目录里带 category
-            # 的可执行文件：以 app 身份跑是 granted，提权到 su 域之后内核会拒。
-            # 所以只对 KSU 自己的域伪造，其余交回原始实现拿真实答案。
-            python3 "$KF/fix_selinux_hide_access_scope.py" . || exit 1
-            grep -q "KSU_SELINUX_HIDE_ACCESS_SCOPE" drivers/kernelsu/feature/selinux_hide.c \
-              || { echo "ERROR: access 伪造范围没收窄"; exit 1; }
-            grep -q 'strncmp(scon, "u:r:su:", 7)' drivers/kernelsu/feature/selinux_hide.c \
-              || { echo "ERROR: access 的 su 域判断没插进去"; exit 1; }
-            grep -q 'strncmp(scon, "u:r:ksu:", 8)' drivers/kernelsu/feature/selinux_hide.c \
-              || { echo "ERROR: access 的 ksu 域判断没插进去"; exit 1; }
-            grep -q 'strncmp(scon, "u:r:priv_app:", 13)' drivers/kernelsu/feature/selinux_hide.c \
-              || { echo "ERROR: access 的 priv_app 域判断没插进去，或前缀长度写错了"; exit 1; }
-            echo "  selinux_hide access 伪造范围已收窄（只对 su/ksu/priv_app）"
+            # 与运行时策略不一致。普通 app 用它判断「我能不能 exec 某文件」就会踩空。
+            #
+            # 上一版只对 KSU 自己的域伪造、其余回退原厂，仍然不够。真机实证：
+            #   echo "u:r:untrusted_app_27:s0 u:object_r:app_data_file:s0 file" \
+            #       > /sys/fs/selinux/access
+            #   -> bash: echo: write error: Invalid argument   (EINVAL)
+            #   读回来是空。
+            # 因为回退之前先跑了 sscanf(buf, "%s %s %hu", ...)，%s 会把 buf 里每个
+            # token 后面的空格原地写成 '\0'。等判定不属于 KSU 域、goto out 回退时，
+            # buf 已被拆成三段；原厂 sel_write_access 再 sscanf 只能解出 1 个字段，
+            # 当场返回 -EINVAL。
+            # libselinux 的 selinux_check_access() 收到 EINVAL 判定查询失败，调用方
+            # 据此认为不能 exec —— MT 终端 exec("bash"): Permission denied。
+            # 整条链不产生 avc，dmesg 干净，所以容易被误判成内核或 SUSFS 的问题。
+            #
+            # 处置：跟 context 一样整条放行。在变量声明之后无条件把 buf 原封不动
+            # 交回原始实现，不做 sscanf、不查 backup_sepolicy、不按域名分流。
+            python3 "$KF/fix_selinux_hide_access_passthrough.py" . || exit 1
+            grep -q "KSU_SELINUX_HIDE_ACCESS_PASSTHROUGH" drivers/kernelsu/feature/selinux_hide.c \
+              || { echo "ERROR: access 整条放行没插进去"; exit 1; }
+            A5=$(grep -n "KSU_SELINUX_HIDE_ACCESS_PASSTHROUGH" drivers/kernelsu/feature/selinux_hide.c | cut -d: -f1)
+            B5=$(grep -n 'sscanf(buf, "%s %s %hu"' drivers/kernelsu/feature/selinux_hide.c | cut -d: -f1)
+            if [ -z "$A5" ] || [ -z "$B5" ] || [ "$A5" -ge "$B5" ]; then
+              echo "ERROR: access 无条件回退位置不对 (A5=$A5 B5=$B5)，sscanf 仍会把 buf 拆坏" >&2
+              exit 1
+            fi
+            echo "  selinux_hide access 整条放行已就位（$A5 < $B5，sscanf 不可达）"
             # su 启动后要 setexeccon("u:r:su:s0")，而 setexeccon 之前 libselinux
             # 会先往 /sys/fs/selinux/context 写一次做预校验，拿回规范化结果。
             # 旧实现用 backup_sepolicy 解析再把 sid 转回字符串，结果和运行时策略
@@ -1095,6 +1120,13 @@ jobs:
                 # SUSFS_LOGI / SUSFS_LOGE 全部展开成空宏，一行都不进内核。
                 # HIDE_KSU_SUSFS_SYMBOLS 是 SUSFS 功能项：实现就在
                 OPTS="$OPTS CONFIG_KSU_SUSFS=y CONFIG_KSU_SUSFS_INLINE_HOOK=y"
+                # SPOOF_UNAME：uname / 构建时间的伪装入口。
+                # 放在基础项里而不是 profile 分支里，是为了让 profile=full 一定带上；
+                # none/min/path_kstat 会在下面的 case 里覆盖成 not set。
+                # 打开后 susfs_set_uname / susfs_spoof_uname 才参与编译，
+                # 配合 kernel_files/fix_susfs_uname_spoof.py 装的 __NR_uname 钩子，
+                # ksud 的 set-uname 才能真正改到 uname -r / uname -v。
+                OPTS="$OPTS CONFIG_KSU_SUSFS_SPOOF_UNAME=y"
                 OPTS="$OPTS CONFIG_KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS=y CONFIG_KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG=y"
                 # IKCONFIG 这一版保持原始 defconfig 的 =y，不做关闭。
                 # 上一版关掉之后卡在开机第二屏。有人会去读 /proc/config.gz
@@ -1165,12 +1197,23 @@ jobs:
               esac
               echo "  profile=${{ inputs.susfs_profile }} 的关闭项已写入"
             fi
-            # uname / 构建时间这一版一律不伪装，显式关掉，防 Kconfig 的 default y
-            # 把它重新打开。SPOOF_UNAME 一开，SUSFS 的 newuname 钩子就会
-            # 把 my_uname 覆盖进去，uname -r / uname -v 变成固定假值。
-            sed -i '/^CONFIG_KSU_SUSFS_SPOOF_UNAME/d;/^# CONFIG_KSU_SUSFS_SPOOF_UNAME is not set/d' "$DFC"
-            echo '# CONFIG_KSU_SUSFS_SPOOF_UNAME is not set' >> "$DFC"
-            echo "  CONFIG_KSU_SUSFS_SPOOF_UNAME 关闭（uname 显示真实版本与真实构建时间）"
+            # uname / 构建时间伪装已恢复。
+            # 先清掉所有旧行，避免 =y 与 not set 同时出现在 defconfig 里——
+            # make olddefconfig 取哪一条不确定，等于埋雷。
+            sed -i '/^CONFIG_KSU_SUSFS_SPOOF_UNAME=/d;/^# CONFIG_KSU_SUSFS_SPOOF_UNAME is not set/d' "$DFC"
+            case "${{ inputs.susfs_profile }}" in
+              none|min|path_kstat)
+                # 分层定位模式下仍关掉，保持「钩子 vs 本体」的对照语义
+                echo '# CONFIG_KSU_SUSFS_SPOOF_UNAME is not set' >> "$DFC"
+                echo "  CONFIG_KSU_SUSFS_SPOOF_UNAME 关闭（profile=${{ inputs.susfs_profile }}，uname 走真实值）"
+                ;;
+              *)
+                # full：真支持。susfs_set_uname / susfs_spoof_uname 参与编译，
+                # 配合 fix_susfs_uname_spoof.py 的 __NR_uname 钩子生效。
+                echo 'CONFIG_KSU_SUSFS_SPOOF_UNAME=y' >> "$DFC"
+                echo "  CONFIG_KSU_SUSFS_SPOOF_UNAME=y（profile=full，uname/构建时间可伪装）"
+                ;;
+            esac
             echo "  defconfig 已追加 SUSFS 项"
           fi
           # MTD / block2mtd / mtdoops 那套 oops 落盘链路这次整块移除了。
@@ -1262,33 +1305,23 @@ jobs:
             echo "ERROR: 缺 kernel_files/silence_logs.py"; exit 1
           fi
           python3 "$GITHUB_WORKSPACE/kernel_files/silence_logs.py" . || exit 1
-          # 让管理器显示「欺骗 uname 支持 = 已启用」，但 CONFIG 保持关闭。
+          # uname / 构建时间伪装已恢复真支持。
           #
-          # SPOOF_UNAME 一开，kernel/sys.c 里 SYSCALL_DEFINE1(newuname) 会被注入
-          #   if (static_branch_likely(&susfs_is_uname_spoof_buffer_set))
-          #       susfs_spoof_uname(&tmp);
-          # __arm64_sys_newuname 的机器码因此变化。实测：打开之后无论
-          # force_feature 有没有注入，都卡开机第二屏、不 panic、不重启。
-          # run169 能开机的前提就是这一项关着。
-          #
-          # 所以 CONFIG 继续关，只把 susfs_get_enabled_features() 里申报本项的
-          # 那块移出 #ifdef，让它无条件参与编译。那段只是往 buffer 拼字符串，
-          # 没有 static key、没有函数调用，纯编译期决定，运行时行为不变。
-          #
-          # 函数定义区（my_uname / susfs_set_uname / susfs_spoof_uname，
-          # fs/susfs.c 里另一处 #ifdef）原样保留，脚本只匹配紧跟
-          # copy_config_to_buf("CONFIG_KSU_SUSFS_SPOOF_UNAME 的那一处。
+          # 现在 CONFIG_KSU_SUSFS_SPOOF_UNAME=y，且 Newuname 钩子已由
+          # fix_susfs_uname_spoof.py 装在 __NR_uname 上，susfs_set_uname /
+          # susfs_spoof_uname 全部参与编译。所以不再需要
+          # show_uname_feature.py 那种「只改申报表、不装钩子」的假启用：
+          # 申报块本来就在 #ifdef 内，CONFIG 打开后会自然编译进去，
+          # 管理器读到的是真实的「已启用」。
           #
           # 日志记录支持这一项保持 run169 原样，不做任何改动。
-          if [ ! -f "$GITHUB_WORKSPACE/kernel_files/show_uname_feature.py" ]; then
-            echo "ERROR: 缺 kernel_files/show_uname_feature.py"; exit 1
-          fi
-          python3 "$GITHUB_WORKSPACE/kernel_files/show_uname_feature.py" . || exit 1
-          grep -q 'KSU_SHOW_UNAME_FEATURE' fs/susfs.c \
-            || { echo "ERROR: 报告块没移出 #ifdef，管理器不会显示「已启用」" >&2; exit 1; }
           grep -q 'copy_config_to_buf("CONFIG_KSU_SUSFS_SPOOF_UNAME' fs/susfs.c \
             || { echo "ERROR: SPOOF_UNAME 报告行丢了" >&2; exit 1; }
-          echo "  SPOOF_UNAME 报告块已移出 #ifdef（管理器显示已启用，sys_newuname 未改动）"
+          grep -q 'void susfs_set_uname(void __user \*\*user_info)' fs/susfs.c \
+            || { echo "ERROR: susfs_set_uname 定义不见了" >&2; exit 1; }
+          grep -q 'void susfs_spoof_uname(struct new_utsname\* tmp)' fs/susfs.c \
+            || { echo "ERROR: susfs_spoof_uname 定义不见了" >&2; exit 1; }
+          echo "  SPOOF_UNAME 真支持：CONFIG=y + newuname 钩子 + 申报块自然编译"
           # 复查交给脚本自己：它只读文件内容行，不会被路径里的 kernelsu 字样干扰。
           # 这里统计降级结果，确认确实动过手：一处 pr_debug 都没有说明没生效。
           D=$(grep -rc "pr_debug(" drivers/kernelsu --include=*.c 2>/dev/null | awk -F: '{s+=$2} END{print s+0}')
@@ -1406,28 +1439,27 @@ jobs:
               || { echo "ERROR: version 的 .data 没指向 init_uts_ns.name.version" >&2; exit 1; }
           fi
 
-          # 5) newuname 钩子不许装（那是 SUSFS 伪装 uname 的入口）
-          # fix_susfs_uname_spoof.py 会改三个文件，这一版一个都不许被动过：
+          # 5) newuname 钩子必须装（SUSFS 伪装 uname 的入口，已恢复）
+          # fix_susfs_uname_spoof.py 会改三个文件，这一版三个都必须到位：
           #   syscall_event_bridge.c  注入 newuname 钩子本体
           #   syscall_event_bridge.h  注入钩子声明
           #   core/init.c             注册 __NR_uname
           for f in drivers/kernelsu/hook/syscall_event_bridge.c \
                    drivers/kernelsu/hook/syscall_event_bridge.h \
                    drivers/kernelsu/core/init.c; do
-            [ -f "$f" ] || continue
-            for m in KSU_SUSFS_UNAME_SPOOF_HOOK ksu_hook_susfs_newuname; do
-              if grep -q "$m" "$f"; then
-                echo "ERROR: $f 里还有 $m，uname 会被伪装" >&2
-                exit 1
-              fi
-            done
+            [ -f "$f" ] || { echo "ERROR: 缺文件 $f，Nova 没部署完整" >&2; exit 1; }
           done
+          grep -q 'KSU_SUSFS_UNAME_SPOOF_HOOK' drivers/kernelsu/hook/syscall_event_bridge.c \
+            || { echo "ERROR: 钩子本体没装进 syscall_event_bridge.c" >&2; exit 1; }
+          grep -q 'ksu_hook_susfs_newuname' drivers/kernelsu/hook/syscall_event_bridge.h \
+            || { echo "ERROR: 钩子声明没进 syscall_event_bridge.h" >&2; exit 1; }
           if [ -f drivers/kernelsu/core/init.c ]; then
-            if grep -q 'ksu_register_syscall_hook(__NR_uname' drivers/kernelsu/core/init.c; then
-              echo "ERROR: newuname 钩子还注册着，去掉它" >&2
-              exit 1
-            fi
+            grep -q 'ksu_register_syscall_hook(__NR_uname' drivers/kernelsu/core/init.c \
+              || { echo "ERROR: newuname 钩子没注册，uname 不会被伪装" >&2; exit 1; }
           fi
+          # kprobe 里 down_write 的写法绝不允许出现，那是 bootloop 的来源
+          ! grep -q 'ksu_set_spoof_version(__rel' drivers/kernelsu/hook/syscall_event_bridge.c \
+            || { echo "ERROR: 有 kprobe 里调 ksu_set_spoof_version 的写法，会 bootloop" >&2; exit 1; }
 
           # 6) 源码里不许残留目标假串
           for bad in '5.4.233-qgki-gef02e3e868c2' 'Thu Apr 25 09:57:23 UTC 2024'; do
@@ -1437,7 +1469,7 @@ jobs:
             fi
           done
 
-          echo "  uname -r / uname -v                 真实值"
+          echo "  uname -r / uname -v                 可被 SUSFS 伪装（默认仍是真实值，直到 set-uname）"
           echo "  /proc/version                       真实值"
           echo "  /proc/sys/kernel/osrelease / version 真实值"
           echo "  dmesg 第一行                         真实值"
@@ -1661,6 +1693,19 @@ jobs:
             exit 1
           fi
           echo "  MODVERSIONS / MODULES / MODULE_UNLOAD / LOCALVERSION 已确认，FORCE_LOAD 保持关闭"
+          # SUSFS uname 伪装：profile=full 时 CONFIG 必须真的开。
+          # 关了的话 susfs_set_uname() 整个函数体不编译，ksud 的 set-uname
+          # 会返回 -EOPNOTSUPP，开机脚本写日志
+          #   Error: set_uname: SUSFS operation not supported, enable it in the running kernel
+          # 表现就是「点应用看似成功、重启后 uname 不变」。
+          if [ "${{ inputs.susfs_profile }}" = "full" ]; then
+            if ! grep -q '^CONFIG_KSU_SUSFS_SPOOF_UNAME=y' out/.config; then
+              echo "ERROR: out/.config 缺 CONFIG_KSU_SUSFS_SPOOF_UNAME=y，uname 无法伪装" >&2
+              grep -E "SPOOF_UNAME" out/.config || true
+              exit 1
+            fi
+            echo "  CONFIG_KSU_SUSFS_SPOOF_UNAME=y 已生效（uname / 构建时间可伪装）"
+          fi
           if grep -q "^CONFIG_DEBUG_INFO_BTF=y" out/.config; then
             if command -v pahole >/dev/null 2>&1; then
               echo "pahole 可用: $(pahole --version 2>/dev/null || echo unknown)"
