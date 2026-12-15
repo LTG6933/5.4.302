@@ -45,7 +45,7 @@ on:
         required: false
         default: false
       susfs_profile:
-        description: 'SUSFS 分层（定位崩溃层用）：none=只编 susfs.c 本体、所有钩子全关；min=只开 SUS_PATH；path_kstat=路径+伪造stat；full=九项全开'
+        description: 'SUSFS 分层（定位崩溃层用）：none=只编 susfs.c 本体、所有钩子全关；min=只开 SUS_PATH；path_kstat=路径+伪造stat；full=功能项全开（不含日志）'
         required: false
         default: 'full'
         type: choice
@@ -215,18 +215,21 @@ jobs:
           # 把 SUSFS 的内置默认值写进内核，开机即生效，
           # 不再依赖 /data/adb/susfsctl 与 /data/adb/post-fs-data.d/susfs.sh。
           # 这一版只写空清单（sus_path_loop / sus_map 都不预置路径），
-          # uname 与构建时间不伪装，不写任何 my_uname 默认值。
+          # 不预置 my_uname 假值。功能本身开着（管理器那一项显示已启用），
+          # 但默认 static key 是 false，不设置就返回真实 uname。
+          # 预置假值等于让开机每个进程（含 init 和 vendor 服务）都读到假版本，
+          # userspace 拿它做版本比较会走错分支 —— #167 卡第二屏就是这么来的。
           if [ -f "$KF/susfs_builtin_defaults.py" ]; then
             python3 "$KF/susfs_builtin_defaults.py" . || exit 1
             grep -q "KSU_SUSFS_BUILTIN_DEFAULTS" fs/susfs.c \
               || { echo "ERROR: susfs 内置默认值标记缺失，补丁没生效"; exit 1; }
             # 反向断言：不许出现硬编码的假版本串。
             # my_uname / susfs_is_uname_spoof_buffer_set 是 SUSFS 原生标识符，
-            # 在 #ifdef CONFIG_KSU_SUSFS_SPOOF_UNAME 里，CONFIG 关掉就不编译，
-            # 源码里存在是正常的，不能拿它们当判据。
+            # CONFIG_KSU_SUSFS_SPOOF_UNAME 开着时它们本来就要编译，源码里存在
+            # 完全正常，不能拿它们当判据。这里只判两个具体的假串。
             for badv in '5.4.233-qgki-gef02e3e868c2' 'Apr 25 09:57:23 UTC 2024'; do
               if grep -qF "$badv" fs/susfs.c; then
-                echo "ERROR: fs/susfs.c 里还有硬编码假值 [$badv]，这一版不伪装" >&2
+                echo "ERROR: fs/susfs.c 里还有硬编码假值 [$badv]，内核出口必须真实" >&2
                 exit 1
               fi
             done
@@ -266,7 +269,7 @@ jobs:
                 exit 1
               fi
             done
-            echo "  susfs 内置默认值已就位（uname 不伪装；loop / map 清单为空）"
+            echo "  susfs 内置默认值已就位（不预置 uname 假值；loop / map 清单为空）"
             # 关掉 ENABLE_LOG 之后 #else 分支缺 SUSFS_LOGI_RL / SUSFS_LOGE_RL，
             # 而源码里有 4 处调用，不补就是未定义标识符，编译直接失败。
             python3 "$KF/fix_susfs_log_macros.py" . || exit 1
@@ -586,10 +589,12 @@ jobs:
             # 正确落点是 newuname 的系统调用钩子，进程上下文里 copy_from_user、
             # copy_to_user 允许睡眠；而 susfs_spoof_uname() 内部只有
             # read_seqbegin/read_seqretry，纯自旋，两层都安全。
-            # uname / 构建时间这一版不伪装，newuname 钩子整段不装。
-            # CONFIG_KSU_SUSFS_SPOOF_UNAME 已经在 defconfig 里关掉，
-            # fs/susfs.c 里 my_uname 相关代码和 susfs_spoof_uname() 都在
-            # #ifdef CONFIG_KSU_SUSFS_SPOOF_UNAME 里，跟着一起不编译。
+            # SUSFS 的 uname 欺骗走的是 kernel/sys.c 里 sys_newuname 的
+            # #ifdef 分支，只改栈上副本，不碰内核 utsname 结构。所以它不需要
+            # 这里的 syscall 钩子。下面这些断言是拦 fix_susfs_uname_spoof.py
+            # 那条路线的：那个脚本往 syscall_event_bridge 注入 newuname 钩子，
+            # 再在 kprobe 上下文里调 ksu_set_spoof_version，会
+            # BUG: scheduling while atomic 直接 panic。这一版不装它。
             # 反向断言：确认钩子和注册都没被装进去。
             if grep -q "KSU_SUSFS_UNAME_SPOOF_HOOK" drivers/kernelsu/hook/syscall_event_bridge.c; then
               echo "ERROR: newuname 钩子还在，uname 会被伪装" >&2
@@ -605,16 +610,32 @@ jobs:
             # SET_UNAME 分支有两处，分属两个分发器：
             #   ksu_hook_susfs_prctl()   由 fix_susfs_prctl_dispatch.py 注入
             #   susfs_dispatch_cmd()     由 fix_susfs_reboot_magic.py 注入
-            # 两处都会调 susfs_set_uname()，而那个函数在
-            # #ifdef CONFIG_KSU_SUSFS_SPOOF_UNAME 里定义。CONFIG 关掉时
-            # 两处都必须被同一个 #ifdef 包住，否则链接期 undefined symbol。
+            # 两处都会调 susfs_set_uname()，而那个函数的定义和声明都在
+            # #ifdef CONFIG_KSU_SUSFS_SPOOF_UNAME 里。本项目 CONFIG 是开的，
+            # 所以现在能链接；但两处仍然必须各自被同一个 #ifdef 包住 ——
+            # 一旦以后把这个 CONFIG 关掉，没有保护的那处就是 undefined symbol，
+            # 编译直接失败。这是给未来留的容错，不是当前必需。
             test "$(grep -c 'case CMD_SUSFS_SET_UNAME' drivers/kernelsu/hook/syscall_event_bridge.c)" = "2" \
               || { echo "ERROR: SET_UNAME 分支数不是 2（prctl 与 reboot 各一处）" >&2; exit 1; }
-            # 两个 case 都必须各自落在某个 CONFIG_KSU_SUSFS_SPOOF_UNAME 块内。
+            # 所有 SUSFS 分发 case 都必须各自落在对应的 CONFIG_KSU_SUSFS_* 块内。
+            # 本项目明确关掉了 CONFIG_KSU_SUSFS_ENABLE_LOG，susfs_enable_log()
+            # 不编译，调用它的那两处一旦没有保护就是 undefined symbol。
+            #
             # 这里用 check_spoof_guard.py 而不是 awk：行号配对的 awk 写法在
             # 遇到不相关的 #endif 时会把更早的 ifdef 行号当成配对，误报通过。
-            # 那个脚本维护真正的嵌套栈，已经用正例/反例/嵌套/#if defined 六组
-            # 用例验证过。
+            # 那个脚本维护真正的嵌套栈，检查 13 个 case：
+            #   SUS_PATH 3 个 / SUS_MOUNT 1 个 / SUS_KSTAT 3 个 / SPOOF_UNAME 1 个
+            #   ENABLE_LOG 1 个 / SPOOF_CMDLINE 1 个 / OPEN_REDIRECT 1 个
+            #   SUS_MAP 1 个 / PRIORITY_UID_FILTER 1 个
+            # 每个在 prctl 与 reboot 两个分发器里各一处。case 标签用正则精确匹配，
+            # 不能用子串 —— ADD_SUS_PATH 是 ADD_SUS_PATH_LOOP 的前缀，
+            # ADD_SUS_KSTAT 是 ADD_SUS_KSTAT_STATICALLY 的前缀，
+            # 用 in 判断会把计数算错。
+            #
+            # 实测覆盖：正例（全开 / 本项目的 UNAME开+LOG关 / 全部子项关 / 连
+            # SUSFS 本体都不开）四组都能编译并真实链接；反例（删掉一处
+            # ENABLE_LOG 的 ifdef）链接期准确报 undefined reference to
+            # `susfs_enable_log'，脚本也准确报出第几行没保护。
             python3 "$KF/check_spoof_guard.py" . || exit 1
           fi
           # susfs 扩展的 get 恒返回 0，管理器从那个字段读到的永远是「没有」。
@@ -1108,7 +1129,11 @@ jobs:
                     ;;
                   *)
                     OPTS="$OPTS CONFIG_KSU_SUSFS_SUS_PATH=y CONFIG_KSU_SUSFS_SUS_MOUNT=y CONFIG_KSU_SUSFS_SUS_KSTAT=y CONFIG_KSU_SUSFS_OPEN_REDIRECT=y CONFIG_KSU_SUSFS_SUS_MAP=y CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER=y"
-                    echo "  SUSFS 编译项：profile=full（九项全开）"
+                    echo "  SUSFS 编译项：profile=full"
+                    echo "    本体 + INLINE_HOOK + HIDE_KSU_SUSFS_SYMBOLS + SPOOF_CMDLINE_OR_BOOTCONFIG"
+                    echo "    + SUS_PATH + SUS_MOUNT + SUS_KSTAT + SUS_MAP + OPEN_REDIRECT + PRIORITY_UID_FILTER"
+                    echo "    + SPOOF_UNAME（defconfig 段加的）  共 11 项 =y"
+                    echo "    ENABLE_LOG 单独压成 is not set，日志记录支持不进内核"
                     ;;
                 esac
               else
@@ -1155,12 +1180,57 @@ jobs:
               esac
               echo "  profile=${{ inputs.susfs_profile }} 的关闭项已写入"
             fi
-            # uname / 构建时间这一版一律不伪装，显式关掉，防 Kconfig 的 default y
-            # 把它重新打开。SPOOF_UNAME 一开，SUSFS 的 newuname 钩子就会
-            # 把 my_uname 覆盖进去，uname -r / uname -v 变成固定假值。
+            # SUSFS 的 uname 欺骗：打开。
+            #
+            # 之前关掉是因为把两件事混在一起了。真正导致卡开机的是：
+            #   #166  改 init_uts_ns.release        -> vendor 模块读 utsname()->release
+            #                                          拿到假版本，vermagic 对不上，卡第一屏
+            #   #167  改 /proc/sys/kernel/osrelease -> userspace 拿它做版本比较，卡第二屏
+            # 而 SUSFS 这个功能两个都不碰，它的实现只有一处（kernel/sys.c）：
+            #
+            #   SYSCALL_DEFINE1(newuname, ...)
+            #   {
+            #       struct new_utsname tmp;
+            #       memcpy(&tmp, utsname(), sizeof(tmp));
+            #   #ifdef CONFIG_KSU_SUSFS_SPOOF_UNAME
+            #       if (static_branch_likely(&susfs_is_uname_spoof_buffer_set))
+            #           susfs_spoof_uname(&tmp);
+            #   #endif
+            #       copy_to_user(name, &tmp, sizeof(tmp));
+            #   }
+            #
+            # 而 utsname() 展开是 &current->nsproxy->uts_ns->name，
+            # 也就是内核里那块真实结构。susfs_spoof_uname(&tmp) 只改栈上副本 tmp，
+            # copy_to_user 之后才交给 userspace。内核自己的 utsname 一个字没动，
+            # vendor 模块读 utsname()->release 拿到的还是真实的 5.4.302-...，
+            # vermagic 照旧对得上。所以开它不会卡开机。
+            #
+            # 默认状态也是安全的：fs/susfs.c 里
+            #   static struct st_susfs_uname my_uname = {0};             全零
+            #   DEFINE_STATIC_KEY_FALSE(susfs_is_uname_spoof_buffer_set); 默认 false
+            # 没人调 susfs_set_uname 时 static key 是 false，sys_newuname 里那个
+            # static_branch_likely 直接跳过，uname 返回真实值。只有管理器里
+            # 手动设置了才生效，传 "default" 还能恢复真实值。
             sed -i '/^CONFIG_KSU_SUSFS_SPOOF_UNAME/d;/^# CONFIG_KSU_SUSFS_SPOOF_UNAME is not set/d' "$DFC"
-            echo '# CONFIG_KSU_SUSFS_SPOOF_UNAME is not set' >> "$DFC"
-            echo "  CONFIG_KSU_SUSFS_SPOOF_UNAME 关闭（uname 显示真实版本与真实构建时间）"
+            echo 'CONFIG_KSU_SUSFS_SPOOF_UNAME=y' >> "$DFC"
+            echo "  CONFIG_KSU_SUSFS_SPOOF_UNAME 打开（默认不生效，管理器设置后才伪装 uname）"
+
+            # SUSFS 的日志记录：完全关掉。
+            # 这一项在 Kconfig 里是 default y，OPTS 里不写它就会自动打开，
+            # 管理器里那行「日志记录支持」就是这么显示成已启用的。必须显式压住。
+            #
+            # 关掉之后 fs/susfs.c 里：
+            #   SUSFS_LOGI / SUSFS_LOGE 走 #else 空宏，一条都不进内核
+            #   susfs_enable_log() 整个函数在 #ifdef 内，不编译
+            #   susfs_get_enabled_features() 不再报告这一项，管理器显示已禁用
+            #
+            # 注意 susfs_enable_log() 不编译之后，分发器里调用它的地方会
+            # undefined symbol。fix_susfs_prctl_dispatch.py 与
+            # fix_susfs_reboot_magic.py 注入的 case 分支已经各自包在同一
+            # #ifdef 里，两处都有保护，所以链接不会断。
+            sed -i '/^CONFIG_KSU_SUSFS_ENABLE_LOG/d;/^# CONFIG_KSU_SUSFS_ENABLE_LOG is not set/d' "$DFC"
+            echo '# CONFIG_KSU_SUSFS_ENABLE_LOG is not set' >> "$DFC"
+            echo "  CONFIG_KSU_SUSFS_ENABLE_LOG 关闭（日志记录支持不再编进内核）"
             # /proc/config.gz 是 root 内核最直接的痕迹：
             #   zgrep -i ksu   /proc/config.gz  -> CONFIG_KSU=y
             #   zgrep -i susfs /proc/config.gz  -> CONFIG_KSU_SUSFS_* 一长串
@@ -1204,8 +1274,12 @@ jobs:
           # 它配套的三个补丁会改 arch/arm64/kernel/traps.c 的 die()，
           # 去掉 panic_on_oops 判断 —— 那是为了让进程态 oops 不 panic 好抓日志。
           # 副作用是早期启动一旦 oops，内核不 panic 也不重启，停在第一屏。
-          # 现在优先要能开机，这一整块连同 seccomp 字段、kallsyms 符号过滤
-          # 一起拿掉了，只留 SUSFS / SukiSU / 固定 uname / 去日志。
+          # 现在优先要能开机，MTD / block2mtd / mtdoops 那一整块已经拿掉。
+          # 保留的是：SUSFS 十一个编译项（含 SUSFS 自己的 uname 欺骗，默认
+          # 不生效、由管理器设置）、SukiSU 本体、kallsyms 的 ksu/susfs 符号
+          # 过滤（38 条，在 fix_kallsyms_hide.py 里）、全树日志降级。
+          # 注意 uname 不再是「固定值」——内核出口一律真实，
+          # 只有 userspace 层的 uname(2) 由 SUSFS 按需替换。
 
       - name: Apply defconfig and verify
         if: false
@@ -1716,6 +1790,23 @@ jobs:
           grep -q "^# CONFIG_IKCONFIG_PROC is not set" out/.config \
             || { echo "ERROR: out/.config 里没有 IKCONFIG_PROC 的关闭项" >&2; exit 1; }
           echo "  /proc/config.gz 已关闭（IKCONFIG 本体仍在）"
+          # SUSFS 的这两项必须在最终 .config 里定型。
+          # 它们两个在 Kconfig 里都是 default y，靠默认值生效 —— 也就是说
+          # defconfig 里不写就等于开着。ENABLE_LOG 之前显示「已启用」就是
+          # 这么来的，源码里搜不到任何地方设过它。
+          # 现在 defconfig 段显式写了 =y / is not set，但这里再断言一次：
+          # 万一以后 sed 顺序被调换、或者 Kconfig 依赖链变化把值顶回来，
+          # 构建阶段就拦下来，不留到刷机之后由你自己在管理器里发现。
+          grep -q "^CONFIG_KSU_SUSFS_SPOOF_UNAME=y" out/.config \
+            || { echo "ERROR: SPOOF_UNAME 没进 out/.config，管理器里「欺骗 uname」不会出现" >&2; exit 1; }
+          if grep -q "^CONFIG_KSU_SUSFS_ENABLE_LOG=y" out/.config; then
+            echo "ERROR: ENABLE_LOG 仍是开的，日志记录支持没关掉" >&2
+            grep -E "SUSFS_ENABLE_LOG" out/.config >&2
+            exit 1
+          fi
+          grep -q "^# CONFIG_KSU_SUSFS_ENABLE_LOG is not set" out/.config \
+            || { echo "ERROR: out/.config 里没有 ENABLE_LOG 的关闭项" >&2; exit 1; }
+          echo "  SPOOF_UNAME 已开 / ENABLE_LOG 已关"
           if grep -q "^CONFIG_MODULE_FORCE_LOAD=y" out/.config; then
             echo "ERROR: CONFIG_MODULE_FORCE_LOAD 被打开了，会卡死开机第一屏" >&2
             exit 1
@@ -1793,6 +1884,25 @@ jobs:
               echo "resolve_btfids: $BTFIDS_BIN"
             fi
           fi
+          # 最终 .config 复核 —— 这一步必须在所有 olddefconfig 跑完之后、
+          # 真正开编之前。前面那次断言位置太早：olddefconfig 会对「没有用户
+          # 定义值的项」重新套 Kconfig 默认值，而 SUSFS_ENABLE_LOG 是 default y。
+          # 虽然 defconfig 里的 "# ... is not set" 会让 sym->flags |= def_flags
+          # 从而被 olddefconfig 保留（confdata.c 的 conf_read 逻辑），但这里
+          # 再核一次，因为它是「依赖默认值才开」的项，最容易被悄悄顶回来。
+          grep -q "^CONFIG_KSU_SUSFS_SPOOF_UNAME=y" out/.config \
+            || { echo "ERROR: olddefconfig 之后 SPOOF_UNAME 丢了，管理器里「欺骗 uname」不会出现" >&2
+                 grep -E "SUSFS_SPOOF_UNAME" out/.config >&2 || true
+                 exit 1; }
+          if grep -q "^CONFIG_KSU_SUSFS_ENABLE_LOG=y" out/.config; then
+            echo "ERROR: olddefconfig 之后 ENABLE_LOG 又变回 y，日志记录会被编进内核" >&2
+            grep -E "SUSFS_ENABLE_LOG" out/.config >&2
+            exit 1
+          fi
+          grep -q "^# CONFIG_KSU_SUSFS_ENABLE_LOG is not set" out/.config \
+            || { echo "ERROR: olddefconfig 之后 ENABLE_LOG 的关闭项没了" >&2 exit 1; }
+          echo "  最终 .config 复核：SPOOF_UNAME=y，ENABLE_LOG 关闭"
+
           if ! mkv "$TARGET" 2>&1 | tee ../build.log; then
             if [ "$TARGET" != "Image" ]; then
               echo "=== target $TARGET 失败，自动回退 Image ==="
