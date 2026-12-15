@@ -963,6 +963,82 @@ jobs:
           echo "  Nova SUSFS 开关数: $(grep -c '^config KSU_SUSFS' drivers/kernelsu/Kconfig)"
           grep -m1 "VERSION_BASE" drivers/kernelsu/Makefile || true
       - name: SUSFS Kconfig and defconfig
+
+        # CONFIG_CFI_CLANG 决定 struct module 里有没有 cfi_check 这个指针：
+        #     #ifdef CONFIG_CFI_CLANG
+        #         cfi_check_fn cfi_check;
+        #     #endif
+        #
+        # 这一项必须关。三次实测：
+        #   #134  关 CFI，888 字节，Image 51802624   正常开机
+        #   #150  CFI + 手工补 cfi_check 凑 896，51870208   卡第一屏
+        #   #165  CFI 真开，896，57700864                  卡第一屏、黑屏、反复重启
+        # 只要 struct module 到 896 就卡，跟怎么到 896 的无关。
+        #
+        # 卡在哪里：CFI 校验失败的含义就是「这个函数指针的类型不对」，
+        # 既然类型不对，后面三种处理没有一种成立：
+        #   panic    CONFIG_PANIC_TIMEOUT=-1，进了 panic 停住不重启      #149
+        #   WARN     警告完控制流继续，照样去调非法目标，真 oops 反复重启  #154
+        #            空操作   不警告也不停，把错误类型的指针当正确的调用，
+        #            内存被踩坏，黑屏、反复重启                          #165
+        #
+        # 为什么会失败：内核用 clang 22 编，vendor 模块用 clang 18 编，
+        # 两边 CFI 类型哈希算法不同，任何跨模块调用都必然校验不过。
+        # 这不是补哪个函数就能修好的问题，只要开着 CFI 就一定会撞上。
+        #
+        # 关掉 CFI 之后 struct module 是 888 字节，genksyms 算出的
+        # module_layout CRC 会变，而 vendor 模块的 __versions 里记的是
+        # 0x1b5583b8。这一项单独由 pin_module_layout_crc.py 用强定义钉回去：
+        #     __visible unsigned long __crc_module_layout = 0x1b5583b8UL;
+        # 于是 check_modstruct_version() 照样通过，整批 vendor 模块正常加载。
+        #
+        # 这个 CRC 是原内核给**所有** vendor 模块生成的，不是某一个模块的值。
+        # wifi、显示、音频、传感器、触控这些全靠它过第一道检查，
+        # 所以这一条无论如何都要保留，跟相机没有关系。
+        #
+        # 相机链那几个模块（camera / leds-qti-flash / hwid / apr_dlkm /
+        # camerallog）按 -qgki-odin-QiuChenly 编，vermagic 第一段与本内核的
+        # -11509ce9-g62792d2b61f7 不同。以前靠白名单跳过比较，现在白名单删了，
+        # 它们会被拒载 —— 这是刻意的，相机那条线走改 APK，内核不为它开口子。
+        # 其余一百多个 vendor 模块 vermagic 与本内核一致，照常加载。
+
+
+        # SUSFS 的日志记录：CONFIG 必须保持 =y，不能关。
+        # 这一项最初我是写成 is not set 的，想彻底压掉，结果卡第二屏
+        # 然后自动重启进 TWRP。根因不是功能，是启动时序（#175 实测）：
+        #
+        #   CONFIG 关掉 -> fs/susfs.c 少 131 处 pr_info
+        #               -> 内核启动快了几百毫秒
+        #               -> system_server 的 AppProfiler 水位快照提前触发
+        #               -> 那一刻 269 个线程正在启动，系统最忙
+        #               -> Debug.isVmapStack() 用 libunwindstack 回溯全部线程
+        #               -> 超过 3 秒，libunwindstack 报 system timeout 3
+        #               -> ART 走 LOG(FATAL) -> Runtime::Abort -> SIGABRT
+        #               -> system_server 死，持着 ActivityManagerProcLock
+        #               -> 卡第二屏 -> 重启 -> bootloader 计数满 -> 进 recovery
+        #
+        # 同一台机器同一 ROM 的对照数据：
+        #   libunwindstack: system timeout 3
+        #       CONFIG 关掉的版本      2589 次
+        #       CONFIG 开着的版本      0 次
+        #
+        # 还有连带问题：CONFIG 关掉后分发器里 case CMD_SUSFS_ENABLE_LOG
+        # 也被压掉，而 ksud 每次开机都无条件调
+        # `ksud susfs enable-log false`，会返回 ERR_CMD_NOT_SUPPORTED：
+        #   Error: enable_log: SUSFS operation not supported
+        # 虽然脚本走 else 分支继续，不影响开机，但是多余的错误。
+        #
+        # 所以这里保持 =y。日志要不要输出交给运行时：
+        #   config 里 enable_log = false -> ksud 开机执行 enable-log false
+        #   -> static_branch_disable(&susfs_is_log_enabled)
+        #   -> SUSFS_LOGI/LOGE 的 static_branch_likely 全部跳过
+        #   -> 一条日志都不输出
+        #
+        # 管理器里那行「日志记录支持」的显示由 hide_log_feature.py 控制：
+        # 它把 susfs_get_enabled_features() 里报告本项的块删掉，
+        # userspace 读不到这个名字，就显示「已禁用」。
+        # 效果与关掉 CONFIG 相同，但启动时序不变，不会崩。
+
         run: |
           set -e
           cd kernel
@@ -1007,43 +1083,6 @@ jobs:
               printf '\nCONFIG_LTO=y\nCONFIG_LTO_CLANG=y\nCONFIG_THINLTO=y\n' >> "$DFC"
               echo "  已注入 LTO（clang 22 full LTO）"
             fi
-            # CONFIG_CFI_CLANG 决定 struct module 里有没有 cfi_check 这个指针：
-            #     #ifdef CONFIG_CFI_CLANG
-            #         cfi_check_fn cfi_check;
-            #     #endif
-            #
-            # 这一项必须关。三次实测：
-            #   #134  关 CFI，888 字节，Image 51802624   正常开机
-            #   #150  CFI + 手工补 cfi_check 凑 896，51870208   卡第一屏
-            #   #165  CFI 真开，896，57700864                  卡第一屏、黑屏、反复重启
-            # 只要 struct module 到 896 就卡，跟怎么到 896 的无关。
-            #
-            # 卡在哪里：CFI 校验失败的含义就是「这个函数指针的类型不对」，
-            # 既然类型不对，后面三种处理没有一种成立：
-            #   panic    CONFIG_PANIC_TIMEOUT=-1，进了 panic 停住不重启      #149
-            #   WARN     警告完控制流继续，照样去调非法目标，真 oops 反复重启  #154
-            #            空操作   不警告也不停，把错误类型的指针当正确的调用，
-            #            内存被踩坏，黑屏、反复重启                          #165
-            #
-            # 为什么会失败：内核用 clang 22 编，vendor 模块用 clang 18 编，
-            # 两边 CFI 类型哈希算法不同，任何跨模块调用都必然校验不过。
-            # 这不是补哪个函数就能修好的问题，只要开着 CFI 就一定会撞上。
-            #
-            # 关掉 CFI 之后 struct module 是 888 字节，genksyms 算出的
-            # module_layout CRC 会变，而 vendor 模块的 __versions 里记的是
-            # 0x1b5583b8。这一项单独由 pin_module_layout_crc.py 用强定义钉回去：
-            #     __visible unsigned long __crc_module_layout = 0x1b5583b8UL;
-            # 于是 check_modstruct_version() 照样通过，整批 vendor 模块正常加载。
-            #
-            # 这个 CRC 是原内核给**所有** vendor 模块生成的，不是某一个模块的值。
-            # wifi、显示、音频、传感器、触控这些全靠它过第一道检查，
-            # 所以这一条无论如何都要保留，跟相机没有关系。
-            #
-            # 相机链那几个模块（camera / leds-qti-flash / hwid / apr_dlkm /
-            # camerallog）按 -qgki-odin-QiuChenly 编，vermagic 第一段与本内核的
-            # -11509ce9-g62792d2b61f7 不同。以前靠白名单跳过比较，现在白名单删了，
-            # 它们会被拒载 —— 这是刻意的，相机那条线走改 APK，内核不为它开口子。
-            # 其余一百多个 vendor 模块 vermagic 与本内核一致，照常加载。
 
             sed -i '/^CONFIG_CFI_CLANG=y/d' "$DFC"
             sed -i '/^# CONFIG_CFI_CLANG is not set/d' "$DFC"
@@ -1224,41 +1263,6 @@ jobs:
             echo 'CONFIG_KSU_SUSFS_SPOOF_UNAME=y' >> "$DFC"
             echo "  CONFIG_KSU_SUSFS_SPOOF_UNAME 打开（默认不生效，管理器设置后才伪装 uname）"
 
-            # SUSFS 的日志记录：CONFIG 必须保持 =y，不能关。
-            # 这一项最初我是写成 is not set 的，想彻底压掉，结果卡第二屏
-            # 然后自动重启进 TWRP。根因不是功能，是启动时序（#175 实测）：
-            #
-            #   CONFIG 关掉 -> fs/susfs.c 少 131 处 pr_info
-            #               -> 内核启动快了几百毫秒
-            #               -> system_server 的 AppProfiler 水位快照提前触发
-            #               -> 那一刻 269 个线程正在启动，系统最忙
-            #               -> Debug.isVmapStack() 用 libunwindstack 回溯全部线程
-            #               -> 超过 3 秒，libunwindstack 报 system timeout 3
-            #               -> ART 走 LOG(FATAL) -> Runtime::Abort -> SIGABRT
-            #               -> system_server 死，持着 ActivityManagerProcLock
-            #               -> 卡第二屏 -> 重启 -> bootloader 计数满 -> 进 recovery
-            #
-            # 同一台机器同一 ROM 的对照数据：
-            #   libunwindstack: system timeout 3
-            #       CONFIG 关掉的版本      2589 次
-            #       CONFIG 开着的版本      0 次
-            #
-            # 还有连带问题：CONFIG 关掉后分发器里 case CMD_SUSFS_ENABLE_LOG
-            # 也被压掉，而 ksud 每次开机都无条件调
-            # `ksud susfs enable-log false`，会返回 ERR_CMD_NOT_SUPPORTED：
-            #   Error: enable_log: SUSFS operation not supported
-            # 虽然脚本走 else 分支继续，不影响开机，但是多余的错误。
-            #
-            # 所以这里保持 =y。日志要不要输出交给运行时：
-            #   config 里 enable_log = false -> ksud 开机执行 enable-log false
-            #   -> static_branch_disable(&susfs_is_log_enabled)
-            #   -> SUSFS_LOGI/LOGE 的 static_branch_likely 全部跳过
-            #   -> 一条日志都不输出
-            #
-            # 管理器里那行「日志记录支持」的显示由 hide_log_feature.py 控制：
-            # 它把 susfs_get_enabled_features() 里报告本项的块删掉，
-            # userspace 读不到这个名字，就显示「已禁用」。
-            # 效果与关掉 CONFIG 相同，但启动时序不变，不会崩。
             sed -i '/^CONFIG_KSU_SUSFS_ENABLE_LOG/d;/^# CONFIG_KSU_SUSFS_ENABLE_LOG is not set/d' "$DFC"
             echo 'CONFIG_KSU_SUSFS_ENABLE_LOG=y' >> "$DFC"
             echo "  CONFIG_KSU_SUSFS_ENABLE_LOG 保持 =y（日志由运行时关闭，避免启动时序崩溃）"
