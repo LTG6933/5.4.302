@@ -62,8 +62,18 @@ su 要切到 u:r:ksu:s0，这个域是 KSU 后加进策略的。实时解析一�
     my_setprocattr     backup 双解析失败      -> goto call_orig
     my_inode_setxattr  context 解析失败       -> goto call_orig
 
-abort_change 那几条（bounded_transition / DYNTRANSITION / ptrace）保留不动，
-那是真正的权限拒绝，原始实现同样会拒。
+abort_change 那几条（bounded_transition / DYNTRANSITION / ptrace）同样收口到
+call_orig。原先判断「那是真正的权限拒绝，原始实现同样会拒」是错的：
+
+这几处调的是 ksu_security_bounded_transition_compat / ksu_avc_has_perm_compat，
+不是原厂的 security_bounded_transition / avc_has_perm，两者判定并不等价。
+app 写 /proc/self/attr/current 切域时，进程是多线程、父进程是 zygote，
+bounded_transition 与 PTRACE 两条必然执行，KSU 版本返回负数就把错误直接
+交给用户态，MT 终端当场 exec("bash"): Permission denied、管理器建不出 shell。
+
+所以把 abort_change 的出口从 return error 改成 goto call_orig。abort_creds
+照旧调用（否则 cred 泄漏），之后交给原厂实现按实时策略重新判一次：
+能过就过，过不了也是原厂行为，与没装 selinux_hide 时完全一致。
 
 幂等：命中 KSU_SELINUX_HIDE_FALLBACK_V2 则跳过。
 
@@ -77,6 +87,7 @@ import os
 import sys
 
 MARK = 'KSU_SELINUX_HIDE_FALLBACK_V2'
+MARK_ABORT = 'KSU_SELINUX_HIDE_ABORT_TO_ORIG'
 TARGET = 'drivers/kernelsu/feature/selinux_hide.c'
 
 OLD_CTX = '''out:
@@ -163,6 +174,32 @@ NEW_PROC = '''    error = ksu_avc_has_perm_compat(mysid, mysid, SECCLASS_PROCESS
     }'''
 
 
+OLD_ABORT = '''abort_change:
+    abort_creds(new);
+    return error;'''
+
+NEW_ABORT = '''abort_change:
+    abort_creds(new);
+    /* KSU_SELINUX_HIDE_ABORT_TO_ORIG
+     * 所有走 abort_change 的失败路径统一交给原厂实现，错误不再抛给用户态。
+     *
+     * 这里原来的写法是 return error，等于「KSU 判失败就拒绝」。但上面四个
+     * 检查用的是 ksu_security_bounded_transition_compat 和
+     * ksu_avc_has_perm_compat，跟原厂的 security_bounded_transition、
+     * avc_has_perm 不是同一份实现，判定并不等价。
+     *
+     * app 写 /proc/self/attr/current 切域时，进程是多线程（bounded_transition
+     * 那条必然走）、父进程是 zygote（PTRACE 那条必然走），任何一个在 KSU 版
+     * 里返回负数，错误就直接落到用户态：
+     *     exec("bash"): Permission denied
+     *     Unable to create a shell!
+     * 而同一时刻原厂实现是能给通过的 —— 所以关掉 selinux_hide 一切正常。
+     *
+     * abort_creds 必须保留，否则 cred 泄漏。之后 goto call_orig 由原厂按
+     * 实时策略重判一次，通过就通过，被拒也是原厂行为。
+     */
+    goto call_orig;'''
+
 OLD_SETX = '''    if (rc)
         return rc;
 
@@ -200,22 +237,58 @@ def main():
         print('ERROR: 缺文件 %s' % p)
         return 1
     s = read(p)
-    if MARK in s:
+    if MARK in s and MARK_ABORT in s:
         print('%s: 已打过，跳过' % TARGET)
         return 0
 
-    for old, new, name in ((OLD_CTX, NEW_CTX, 'my_write_context'),
-                           (OLD_ACCESS, NEW_ACCESS, 'my_write_access'),
-                           (OLD_PROC, NEW_PROC, 'my_setprocattr'),
-                           (OLD_SETX, NEW_SETX, 'my_inode_setxattr')):
+    pairs = []
+    if MARK not in s:
+        pairs.extend([(OLD_CTX, NEW_CTX, 'my_write_context'),
+                      (OLD_ACCESS, NEW_ACCESS, 'my_write_access'),
+                      (OLD_PROC, NEW_PROC, 'my_setprocattr'),
+                      (OLD_SETX, NEW_SETX, 'my_inode_setxattr')])
+    if MARK_ABORT not in s:
+        pairs.append((OLD_ABORT, NEW_ABORT, 'abort_change 出口'))
+    else:
+        print('  abort_change 出口已是新形态，只补前四段')
+
+    for old, new, name in pairs:
         n = s.count(old)
         if n != 1:
             print('ERROR: %s 的锚点出现 %d 次（期望 1）' % (name, n))
             return 1
         s = s.replace(old, new, 1)
 
+    # 反向断言一：四道 goto abort_change 必须原样还在，别被顺手改掉
+    n_abort = s.count('goto abort_change;')
+    if n_abort != 4:
+        print('ERROR: goto abort_change 应为 4 处，实际 %d 处' % n_abort)
+        return 1
+
+    # 反向断言二：abort_change 块必须是 abort_creds + goto call_orig
+    if 'abort_change:\n    abort_creds(new);' not in s:
+        print('ERROR: abort_change 块结构变了')
+        return 1
+    if 'abort_change:\n    abort_creds(new);' in s and MARK_ABORT not in s:
+        print('ERROR: abort_change 收口没写进去')
+        return 1
+
+    # 反向断言三：整个函数里 leaf 出口只剩两个——return size（成功）和
+    # call_orig 里的 original(...)。不允许再有 return error 直接抛给用户态。
+    proc = s.split('__nocfi my_setprocattr(const char *name, void *value, size_t size)')
+    if len(proc) != 2:
+        print('ERROR: 定位 my_setprocattr 失败')
+        return 1
+    body = proc[1].split('\nstatic ')[0]
+    if 'return error;' in body:
+        print('ERROR: my_setprocattr 里还有 return error 直接抛给用户态')
+        return 1
+    if 'return error2' in body:
+        print('ERROR: my_setprocattr 里还有 return error2 直接抛给用户态')
+        return 1
+
     write(p, s)
-    print('%s: 六处失败回退已补（context / access / setprocattr x3 / setxattr）' % TARGET)
+    print('%s: 失败回退已补（context / access / setprocattr x3 / setxattr / abort_change 收口）' % TARGET)
     return 0
 
 
