@@ -15,10 +15,14 @@ susfs_set_uname / susfs_add_sus_path_loop / susfs_add_sus_map
 
 三批内容
 --------
-1) uname 这一版不伪装
-   CONFIG_KSU_SUSFS_SPOOF_UNAME 已在 defconfig 里显式关闭，
-   my_uname 默认值和 newuname 钩子都不装。uname(2) 返回真实内核版本
-   5.4.302-11509ce9-g62792d2b61f7 与真实编译时间。
+1) uname 默认不预置假值（功能开着，由管理器按需设置）
+   CONFIG_KSU_SUSFS_SPOOF_UNAME 是开的，管理器里那一项显示已启用。
+   但这里不写 my_uname 默认值，DEFINE_STATIC_KEY_FALSE 保持 false，
+   sys_newuname 里那个 static_branch_likely 会跳过替换，
+   uname(2) 返回内核真实的 5.4.302-11509ce9-g62792d2b61f7 与真实编译时间。
+   在管理器里手动设置才会生效，传 "default" 可以恢复真实值。
+   不预置的理由：预置等于让开机每个进程都读到假版本，userspace 拿它做
+   版本比较会走错分支，#167 卡第二屏就是这么来的。
 
 2) 六条 sus_path_loop
    只把路径字符串挂到 LH_SUS_PATH_LOOP 链表上，不做任何路径解析，
@@ -56,10 +60,19 @@ BUILTIN_INIT = '''	INIT_WORK(&susfs_extra_works, susfs_run_extra_works);
 	 * /data/adb/susfsctl 与 /data/adb/post-fs-data.d/susfs.sh。
 	 * 详细说明见 kernel_files/susfs_builtin_defaults.py 文件头。
 	 */
-	/* uname / 构建时间这一版不伪装，这里不写任何 my_uname 默认值。
-	 * CONFIG_KSU_SUSFS_SPOOF_UNAME 在 defconfig 里已显式关闭，
-	 * newuname 钩子也不装，uname(2) 返回的是内核真实的
+	/* uname 这里不写任何 my_uname 默认值，是有意的。
+	 * CONFIG_KSU_SUSFS_SPOOF_UNAME 是开着的（管理器里那一项显示已启用），
+	 * 但功能是否生效由 fs/susfs.c 里这两个决定：
+	 *     static struct st_susfs_uname my_uname = {0};              全零
+	 *     DEFINE_STATIC_KEY_FALSE(susfs_is_uname_spoof_buffer_set); 默认 false
+	 * 只要这里不预置假值，static key 就是 false，sys_newuname 里那个
+	 * static_branch_likely 直接跳过，uname(2) 返回内核真实的
 	 * 5.4.302-11509ce9-g62792d2b61f7 与真实编译时间。
+	 * 之后在管理器里设置才会生效，传 "default" 可以恢复真实值。
+	 *
+	 * 之所以不预置：一旦这里写死假串，开机的每一个进程（包括 init 和
+	 * vendor 服务）读到的 uname 都是假的，userspace 拿它做版本比较会走错
+	 * 分支 —— #167 卡第二屏就是这么来的。留给管理器按需设置才安全。
 	 */
 #ifdef CONFIG_KSU_SUSFS_SUS_PATH
 	{
@@ -159,10 +172,10 @@ def main():
         if need not in s:
             print('ERROR: 插入后找不到 %s' % need)
             return 1
-    # 这一版不伪装 uname，源码里不许出现硬编码的假版本串。
+    # 不许出现硬编码的假版本串。
     # 注意：my_uname / susfs_is_uname_spoof_buffer_set 是 SUSFS 原生标识符，
-    # 它们在 #ifdef CONFIG_KSU_SUSFS_SPOOF_UNAME 里，CONFIG 关掉就不编译，
-    # 源码里存在是正常的，不能拿它们当判据。
+    # CONFIG_KSU_SUSFS_SPOOF_UNAME 开着时本来就要编译，源码里存在是正常的，
+    # 不能拿它们当判据。这里只判两个具体的假串。
     for badv in ('5.4.233-qgki-gef02e3e868c2', 'Apr 25 09:57:23 UTC 2024'):
         if badv in s:
             print('ERROR: fs/susfs.c 里还有硬编码假值 [%s]，这一版不伪装' % badv)
@@ -184,7 +197,7 @@ def main():
 
     with io.open(p, 'w', encoding='utf-8') as f:
         f.write(s)
-    print('%s: 已写入内置默认值（uname 不伪装；sus_path_loop / sus_map 清单为空）' % TARGET)
+    print('%s: 已写入内置默认值（不预置 uname 假值；sus_path_loop / sus_map 清单为空）' % TARGET)
     return 0
 
 
