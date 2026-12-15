@@ -1111,7 +1111,13 @@ jobs:
               echo "ERROR: kretprobe 变量定义在用之后 (定义=$K1/$K2 使用=$K3/$K4)，编译会报 undeclared" >&2
               exit 1
             fi
-            echo "  开关自愈已就位（write_op 自建 + status kretprobe）"
+            # 字符串必须闭合：paste 生成的 C 里如果 \n 变成真换行，
+            # printf 的引号会跨行，clang 报 missing terminating '"'，
+            # 然后引号一路吞到后面的 #include，报
+            # "embedding a #include directive within macro arguments"
+            grep -q "不闭合的字符串" "$KF/fix_selinux_hide_54_hardening.py" \
+              || { echo "ERROR: hardening 脚本缺引号自检，断行的 C 会溜到编译"; exit 1; }
+            echo "  开关自愈已就位（write_op 自建 + status kretprobe，脚本内建引号自检）"
           fi
 
       - name: SUSFS Kconfig and defconfig
