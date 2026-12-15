@@ -849,6 +849,63 @@ jobs:
               || { echo "ERROR: -DCONFIG_KPM=1 没写进去"; exit 1; }
             echo "  KPM 内置宏已补"
           fi
+          # /sys/fs/selinux/policy 出口清洗。检测器读这份二进制做字符串搜索，
+          # 抓的是 "untrusted_app -> ksu_file read" / "lsposed_file" 这类条目。
+          # 逐条改名只能治标：KSU 以后加任何新规则都会再冒出来。
+          # 这里把 sel_policy_ops.open 换掉，让 policy 出口直接吐
+          # backup_sepolicy（apply_kernelsu_rules 里在加规则之前做的完整副本）。
+          # 运行时策略完全不动，只改回给用户态的那一份。
+          if [ "${{ inputs.apply_ksu }}" = "true" ]; then
+            python3 "$KF/fix_policy_scrub.py" . || exit 1
+            grep -q "KSU_POLICY_SCRUB" drivers/kernelsu/feature/selinux_hide.c \
+              || { echo "ERROR: policy scrub 实现没追加"; exit 1; }
+            grep -q "ksu_my_open_policy" drivers/kernelsu/feature/selinux_hide.c \
+              || { echo "ERROR: policy scrub 缺 open 钩子"; exit 1; }
+            grep -q 'find_kernel_symbol_exact("sel_policy_ops")' drivers/kernelsu/feature/selinux_hide.c \
+              || { echo "ERROR: policy scrub 没去找 sel_policy_ops"; exit 1; }
+            grep -q "policydb_write(db, &fp)" drivers/kernelsu/feature/selinux_hide.c \
+              || { echo "ERROR: policy scrub 缺 policydb_write 序列化"; exit 1; }
+            # backup_sepolicy 会在 boot_completed 时被 drop_backup_if_unused 回收，
+            # 不顶住 keep_backup 的话 policy 出口会拿到 NULL 或踩到已释放内存。
+            awk '/KSU_POLICY_SCRUB/,0' drivers/kernelsu/feature/selinux_hide.c \
+              | grep -q "ksu_selinux_hide_keep_backup = true;" \
+              || { echo "ERROR: policy scrub 没顶住 keep_backup，backup 会被回收"; exit 1; }
+            # 第二条路：进程上下文出口。ps -Z / getcon() / 检测器枚举进程
+            # 读的是 /proc/<pid>/attr/current，走 proc_pid_attr_read，
+            # policy 清洗碰不到。这里接管 proc_pid_attr_operations.read。
+            grep -q 'find_kernel_symbol_exact("proc_pid_attr_operations")' drivers/kernelsu/feature/selinux_hide.c \
+              || { echo "ERROR: attr 清洗没去找 proc_pid_attr_operations"; exit 1; }
+            grep -q "ksu_my_attr_read" drivers/kernelsu/feature/selinux_hide.c \
+              || { echo "ERROR: attr 清洗缺 read 钩子"; exit 1; }
+            awk '/KSU_POLICY_SCRUB/,0' drivers/kernelsu/feature/selinux_hide.c \
+              | grep -q "current_uid().val < 10000" \
+              || { echo "ERROR: attr 清洗没做 uid 判断，root 会看到假域名"; exit 1; }
+            awk '/KSU_POLICY_SCRUB/,0' drivers/kernelsu/feature/selinux_hide.c \
+              | grep -q "BUILD_BUG_ON(sizeof(KSU_ATTR_REAL) != sizeof(KSU_ATTR_FAKE));" \
+              || { echo "ERROR: attr 清洗缺编译期长度校验"; exit 1; }
+            # 前向声明必须在 install 调用之前，否则内核 -Werror=implicit-function-declaration 直接编译失败
+            C1=$(grep -n "static void ksu_attr_scrub_install(void);" drivers/kernelsu/feature/selinux_hide.c | cut -d: -f1)
+            C2=$(grep -n "\tksu_attr_scrub_install();" drivers/kernelsu/feature/selinux_hide.c | cut -d: -f1)
+            if [ -z "$C1" ] || [ -z "$C2" ] || [ "$C1" -ge "$C2" ]; then
+              echo "ERROR: ksu_attr_scrub_install 前向声明位置不对 (声明=$C1 调用=$C2)" >&2
+              exit 1
+            fi
+            echo "  attr/current 清洗已就位（声明 $C1 < 调用 $C2）"
+            grep -q "ksu_policy_scrub_install" drivers/kernelsu/feature/selinux_hide.h \
+              || { echo "ERROR: policy scrub 声明没进 selinux_hide.h"; exit 1; }
+            grep -q '#include "feature/selinux_hide.h"' drivers/kernelsu/selinux/rules.c \
+              || { echo "ERROR: rules.c 没 include selinux_hide.h"; exit 1; }
+            # 调用必须落在 mutex_unlock 之后，early return 的路径才能走到
+            B6=$(grep -n 'mutex_unlock(&selinux_state.policy_mutex);' drivers/kernelsu/selinux/rules.c | head -1 | cut -d: -f1)
+            A6=$(grep -n 'ksu_policy_scrub_install();' drivers/kernelsu/selinux/rules.c | head -1 | cut -d: -f1)
+            if [ -z "$A6" ] || [ -z "$B6" ] || [ "$A6" -le "$B6" ]; then
+              echo "ERROR: policy scrub 调用位置不对 (A6=$A6 B6=$B6)，early return 会跳过" >&2
+              exit 1
+            fi
+            test "$(grep -c 'KSU_POLICY_SCRUB' drivers/kernelsu/feature/selinux_hide.c)" = "1" \
+              || { echo "ERROR: policy scrub 标记重复"; exit 1; }
+            echo "  policy 出口清洗已就位（$A6 > $B6，sel_policy_ops.open 已接管）"
+          fi
           # 只读扫描：一次性列出 Nova 里所有可能缺 5.4 API 的位置，
           # 省掉「一轮编译只暴露一个错误」的来回
           python3 "$KF/scan_nova_54.py" . || true
