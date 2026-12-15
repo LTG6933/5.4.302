@@ -112,9 +112,8 @@ GUARD_NEW = '''    /* KSU_54_HARDEN: 拼表失败时 selinux_write_op 指向全�
 
 # ------------------------------------------------------- 2. status 改 kretprobe
 STATUS_OLD_START = 'static void hook_selinux_status_open()\n{'
-STATUS_NEW = '''/* KSU_54_HARDEN: 原来找 "sel_handle_status_ops"（static const 数据符号，
- * 不在 kallsyms），永远失败，fake status 从来没装上过。
- * 改成 kretprobe 挂 sel_open_handle_status，返回时替换 private_data。 */
+STATUS_FWD = '''/* KSU_54_HARDEN: status kretprobe 的状态必须在 unhook() 之前可见。
+ * unhook 在文件靠前的位置就要用到这两个变量，所以定义放这里。 */
 #ifdef CONFIG_KRETPROBES
 struct ksu_status_data {
     struct file *filp;
@@ -143,7 +142,11 @@ static int ksu_status_ret(struct kretprobe_instance *ri, struct pt_regs *regs)
     return 0;
 }
 #endif /* CONFIG_KRETPROBES */
+'''
 
+STATUS_NEW = '''/* KSU_54_HARDEN: 原来找 "sel_handle_status_ops"（static const 数据符号，
+ * 不在 kallsyms），永远失败，fake status 从来没装上过。
+ * 改成 kretprobe 挂 sel_open_handle_status，返回时替换 private_data。 */
 static void hook_selinux_status_open()
 {
 #ifdef CONFIG_KRETPROBES
@@ -161,13 +164,13 @@ static void hook_selinux_status_open()
 
     ret = register_kretprobe(&ksu_status_krp);
     if (ret) {
-        pr_err("selinux_hide: register_kretprobe(sel_open_handle_status) 失败 %d\\n", ret);
+        pr_err("selinux_hide: register_kretprobe(sel_open_handle_status) 失败 %d\n", ret);
         return;
     }
     ksu_status_probe_ok = true;
-    pr_info("selinux_hide: fake status 已接管（kretprobe）\\n");
+    pr_info("selinux_hide: fake status 已接管（kretprobe）\n");
 #else
-    pr_warn("selinux_hide: CONFIG_KRETPROBES 未开，fake status 装不上\\n");
+    pr_warn("selinux_hide: CONFIG_KRETPROBES 未开，fake status 装不上\n");
 #endif
 }'''
 
@@ -262,6 +265,12 @@ def patch(root):
     if n != 1:
         raise SystemExit('ERROR: setprocattr hook 调用出现 %d 次' % n)
     s = s.replace(u_old, u_new, 1)
+
+    # 1d. kretprobe 状态定义必须放在 unhook() 之前（unhook 要用它们）
+    fwd_anchor = 'static void hook_selinux_status_open();'
+    if s.count(fwd_anchor) != 1:
+        raise SystemExit('ERROR: 前向声明出现 %d 次' % s.count(fwd_anchor))
+    s = s.replace(fwd_anchor, STATUS_FWD + '\n' + fwd_anchor, 1)
 
     # 2. status 改 kretprobe：整段替换 hook_selinux_status_open
     i = s.find(STATUS_OLD_START)
