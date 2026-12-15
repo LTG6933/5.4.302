@@ -60,6 +60,10 @@ KEYWORDS = ('ksu', 'kernelsu', 'susfs')
 FILTER_BY_KEYWORD = False
 
 # 一级打印宏，按长度倒序，避免 pr_info_ratelimited 被 pr_info 抢先匹配
+# 这些标记所在的语句不降级：policy/attr 清洗的诊断必须能在 dmesg 看到，
+# 否则 hook 装没装上、符号找没找到全都是静默的。
+KEEP_MARKERS = ('policy_scrub:', 'attr_scrub:')
+
 FROM_MACROS = ('pr_info_ratelimited', 'pr_err_ratelimited',
                'pr_warn_ratelimited', 'pr_notice_ratelimited',
                'pr_info', 'pr_err', 'pr_warn', 'pr_notice')
@@ -122,6 +126,8 @@ def silence_file(path):
         o = text.find('(', m.start())
         e = stmt_end(text, o)
         stmt = text[m.start():e + 1]
+        if any(k in stmt for k in KEEP_MARKERS):
+            continue
         if FILTER_BY_KEYWORD and not any(k in stmt.lower() for k in KEYWORDS):
             continue
         edits.append((m.start(), m.start() + len(macro), macro))
