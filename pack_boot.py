@@ -46,29 +46,13 @@ OFF_HEADER_VERSION = 0x28
 
 # 往 cmdline 里注入的参数。
 #
-# 这一条必须填，留空会卡开机第二屏，而且不重启，一直卡。
-#
-# 实测证据：odin 上能正常开机那版，/proc/cmdline 原文里有
-#     ... buildvariant=user force_feature=selinux_hide:0 androidboot.verifiedbootstate=orange ...
-# 也就是说这串本来就是这台机器 cmdline 的一部分，不是我们新加的。
-# 之前一度把它清空、还加了断言禁止出现，结果就是卡第二屏。
-#
-# 语义（KSU 的 module_param_cb，内核侧 policy/feature.c 从命令行解析）：
-# 把 selinux_hide 强制锁成 0，并拒绝 userspace 用 SET_FEATURE 改回来。
-#
-# 为什么留空会卡：selinux_hide 会 hook selinux_setprocattr。init 在开机
-# 早期给文件/进程打 SELinux 标签时，写进去的域被 hook 伪造成别的值，
-# 进程实际域和它以为的不一致，exec 被拒、服务起不来，init 一直等下去。
-# 内核不 panic，所以是「卡第二屏、不重启、一直卡」，不是 panic 后重启。
-#
-# 另一种可见症状（管理器里「隐藏 SELinux 修改」被打开时）：
+# force_feature=selinux_hide:0 —— 开机时把 KSU 的 selinux_hide 特性强制关掉。
+# 它 hook 了 selinux_setprocattr，MT 管理器启动终端子进程时写
+# /proc/self/attr/current 切域，被这个 hook 伪造成别的值，子进程实际域和
+# 它以为的不一致，exec bash 就失败。真机表现：MT 终端报
 #   CANNOT LINK EXECUTABLE "bash": library "libandroid-support.so" not found
-# 关掉那个开关就恢复 —— 关开关就是这个参数的运行时版本。但运行时开关
-# 重启后会被管理器重新打开，写进 cmdline 才是持久的。
-#
-# 隐蔽性方面的取舍：/proc/cmdline 是 0444，任何 app 都能读，这串确实会
-# 暴露 selinux_hide 这个特性名。但它本来就在原机 cmdline 上，删掉它反而
-# 让机器开不了机。优先级是能开机 > 隐藏。
+# 而管理器里那个「隐藏 SELinux 修改」开关关掉就恢复正常 —— 关开关就是
+# 这个参数的运行时版本，但重启后管理器可能又把它打开，所以写进 cmdline 锁死。
 INJECT_CMDLINE = 'force_feature=selinux_hide:0'
 
 
@@ -173,16 +157,8 @@ def main():
         errs.append('输出长度不符')
     coff, csize, _ver = cmdline_region(out)
     got = bytes(out[coff:coff + csize]).split(b'\0')[0].decode('utf-8', 'replace')
-    # INJECT_CMDLINE 为空时不做这条校验。
-    # '' not in list 恒为真，不加判断会每次误报「cmdline 里没有 」。
-    if INJECT_CMDLINE:
-        if INJECT_CMDLINE not in got.split():
-            errs.append('cmdline 里没有 %s' % INJECT_CMDLINE)
-    else:
-        # 空注入时反过来断言：命令里不许出现 force_feature=，
-        # 那是 KSU 的模块参数，出现在 0444 的 /proc/cmdline 里就等于自报家门
-        if 'force_feature=' in got:
-            errs.append('cmdline 里仍然有 force_feature=，会把 KSU 暴露给任何 app')
+    if INJECT_CMDLINE not in got.split():
+        errs.append('cmdline 里没有 %s' % INJECT_CMDLINE)
     # ramdisk 的 gzip 流必须能在输出里原样找到并解压
     pos = out.find(rest, PAGE + len(image))
     if pos < 0:
@@ -190,11 +166,9 @@ def main():
     if errs:
         print('ERROR: 自检未通过 -> %s' % '; '.join(errs))
         return 1
-    tail = ('cmdline 未注入额外参数' if not INJECT_CMDLINE
-            else 'cmdline 已注入 %s' % INJECT_CMDLINE)
     print('  自检通过：kernel_size=%d ramdisk_size=%d 段边界自洽，'
-          '内核段之后 %d B 逐字节一致，%s'
-          % (len(image), rsize, len(rest), tail))
+          '内核段之后 %d B 逐字节一致，cmdline 已注入 force_feature'
+          % (len(image), rsize, len(rest)))
     return 0
 
 
