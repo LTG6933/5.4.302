@@ -100,7 +100,7 @@ HOOK = r'''
  * 千万不要改成在 reboot/prctl 的 kprobe 里调 ksu_set_spoof_version()：
  * 那个函数会 down_write(&uts_sem)，kprobe 上下文里必然 scheduling while atomic。
  */
-#ifdef CONFIG_KSU_SUSFS
+#ifdef CONFIG_KSU_SUSFS_SPOOF_UNAME
 #include <linux/utsname.h>
 #include <linux/uaccess.h>
 
@@ -130,18 +130,18 @@ long __nocfi ksu_hook_susfs_newuname(int orig_nr, const struct pt_regs *regs)
 
 	return ret;
 }
-#endif /* CONFIG_KSU_SUSFS */
+#endif /* CONFIG_KSU_SUSFS_SPOOF_UNAME */
 '''
 
 DECL = r'''
 /* KSU_SUSFS_UNAME_SPOOF_HOOK */
-#ifdef CONFIG_KSU_SUSFS
+#ifdef CONFIG_KSU_SUSFS_SPOOF_UNAME
 long ksu_hook_susfs_newuname(int orig_nr, const struct pt_regs *regs);
 #endif
 '''
 
 REGISTER = r'''
-#ifdef CONFIG_KSU_SUSFS
+#ifdef CONFIG_KSU_SUSFS_SPOOF_UNAME
     /* KSU_SUSFS_UNAME_SPOOF_HOOK
      * 把 newuname 接到 susfs_spoof_uname，让 susfsctl set-uname 真正生效。
      * 注意号宏：5.4 的 asm-generic/unistd.h 里是
