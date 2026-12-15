@@ -754,7 +754,8 @@ jobs:
             # 旧实现用 backup_sepolicy 解析再把 sid 转回字符串，结果和运行时策略
             # 对不上，app 拿它去 setexeccon 必失败，exec 随即被拒，报 error=13。
             # 只要算得出来就会返回错的结果，所以「失败才回退」救不了，得整条放行。
-            python3 "$KF/fix_selinux_hide_context_passthrough.py" . || exit 1
+            python3 "$KF/fix_selinux_hide_context_passthrough.py" .
+          python3 "$KF/fix_selinux_hide_54_hardening.py" . || exit 1
             grep -q "KSU_SELINUX_HIDE_CONTEXT_PASSTHROUGH" drivers/kernelsu/feature/selinux_hide.c \
               || { echo "ERROR: context 放行没插进去"; exit 1; }
             A3=$(grep -n "KSU_SELINUX_HIDE_CONTEXT_PASSTHROUGH" drivers/kernelsu/feature/selinux_hide.c | cut -d: -f1)
@@ -979,30 +980,71 @@ jobs:
             python3 "$KF/fix_policy_scrub.py" . || exit 1
             grep -q "KSU_POLICY_SCRUB" drivers/kernelsu/feature/selinux_hide.c \
               || { echo "ERROR: policy scrub 实现没追加"; exit 1; }
-            grep -q "ksu_my_open_policy" drivers/kernelsu/feature/selinux_hide.c \
-              || { echo "ERROR: policy scrub 缺 open 钩子"; exit 1; }
-            grep -q 'find_kernel_symbol_exact("sel_policy_ops")' drivers/kernelsu/feature/selinux_hide.c \
-              || { echo "ERROR: policy scrub 没去找 sel_policy_ops"; exit 1; }
+            # 必须走函数符号：sel_policy_ops / proc_pid_attr_operations 都是
+            # static const 数据，CONFIG_KALLSYMS_ALL=n 时不在 kallsyms，
+            # 用它们会让 hook 静默失效（上一版就是这么失败的）。
+            grep -q 'find_kernel_symbol_exact("sel_read_policy")' drivers/kernelsu/feature/selinux_hide.c \
+              || { echo "ERROR: policy scrub 没去找 sel_read_policy"; exit 1; }
+            grep -q 'find_kernel_symbol_exact("sel_mmap_policy")' drivers/kernelsu/feature/selinux_hide.c \
+              || { echo "ERROR: policy scrub 没去找 sel_mmap_policy"; exit 1; }
+            # 精确匹配 find_kernel_symbol_exact 调用，注释里提到这两个名字是说明性质的
+            awk '/KSU_POLICY_SCRUB/,0' drivers/kernelsu/feature/selinux_hide.c \
+              | grep -q 'find_kernel_symbol_exact("sel_policy_ops")' \
+              && { echo "ERROR: 还在依赖 sel_policy_ops 数据符号，KALLSYMS_ALL=n 会失效"; exit 1; }
+            awk '/KSU_POLICY_SCRUB/,0' drivers/kernelsu/feature/selinux_hide.c \
+              | grep -q 'find_kernel_symbol_exact("proc_pid_attr_operations")' \
+              && { echo "ERROR: 还在依赖 proc_pid_attr_operations 数据符号"; exit 1; }
             grep -q "policydb_write(db, &fp)" drivers/kernelsu/feature/selinux_hide.c \
               || { echo "ERROR: policy scrub 缺 policydb_write 序列化"; exit 1; }
-            # backup_sepolicy 会在 boot_completed 时被 drop_backup_if_unused 回收，
-            # 不顶住 keep_backup 的话 policy 出口会拿到 NULL 或踩到已释放内存。
-            awk '/KSU_POLICY_SCRUB/,0' drivers/kernelsu/feature/selinux_hide.c \
-              | grep -q "ksu_selinux_hide_keep_backup = true;" \
-              || { echo "ERROR: policy scrub 没顶住 keep_backup，backup 会被回收"; exit 1; }
+            grep -q "__nocfi ksu_my_sel_read_policy" drivers/kernelsu/feature/selinux_hide.c \
+              || { echo "ERROR: policy scrub 缺 read 替代实现"; exit 1; }
+            grep -q "__nocfi ksu_my_sel_mmap_policy" drivers/kernelsu/feature/selinux_hide.c \
+              || { echo "ERROR: policy scrub 缺 mmap 替代实现"; exit 1; }
+            grep -qF "vmalloc_to_page((char *)ksu_clean_data + offset)" drivers/kernelsu/feature/selinux_hide.c \
+              || { echo "ERROR: policy scrub 的 fault 没用 vmalloc_to_page，mmap 会挂"; exit 1; }
+            grep -qF "roundup(ksu_clean_alloc, PAGE_SIZE)" drivers/kernelsu/feature/selinux_hide.c \
+              || { echo "ERROR: fault 用 len 判断会让检测器按 i_size 映射后吃 SIGBUS，必须用 alloc"; exit 1; }
+            grep -qF "alloc = cap + KSU_CLEAN_PAD;" drivers/kernelsu/feature/selinux_hide.c \
+              || { echo "ERROR: 分配没加尾部余量，mmap 按 i_size 会被拒"; exit 1; }
+            grep -qF "if (want > avail) {" drivers/kernelsu/feature/selinux_hide.c \
+              || { echo "ERROR: mmap 长度超出时必须返回 -EINVAL，静默截短会让检测器 SIGSEGV"; exit 1; }
             # 第二条路：进程上下文出口。ps -Z / getcon() / 检测器枚举进程
-            # 读的是 /proc/<pid>/attr/current，走 proc_pid_attr_read，
-            # policy 清洗碰不到。这里接管 proc_pid_attr_operations.read。
-            grep -q 'find_kernel_symbol_exact("proc_pid_attr_operations")' drivers/kernelsu/feature/selinux_hide.c \
-              || { echo "ERROR: attr 清洗没去找 proc_pid_attr_operations"; exit 1; }
-            grep -q "ksu_my_attr_read" drivers/kernelsu/feature/selinux_hide.c \
-              || { echo "ERROR: attr 清洗缺 read 钩子"; exit 1; }
+            # 读的是 /proc/<pid>/attr/current。
+            #
+            # 不能 patch proc_pid_attr_read：它内部要 get_proc_task(inode)，
+            # 而 get_proc_task / proc_pid / PROC_I 都是 fs/proc/internal.h 的
+            # static inline，inline 函数不进 kallsyms；struct proc_inode 又带
+            # __randomize_layout，硬编码 vfs_inode 偏移不可靠。
+            # 改成挂 security_getprocattr 的 kretprobe（导出符号 T，必在）。
+            grep -qF 'kp.symbol_name = "security_getprocattr"' drivers/kernelsu/feature/selinux_hide.c \
+              || { echo "ERROR: attr 清洗没挂 security_getprocattr"; exit 1; }
+            grep -qF "ret = register_kretprobe(&ksu_gp_krp);" drivers/kernelsu/feature/selinux_hide.c \
+              || { echo "ERROR: attr 清洗没真正注册 kretprobe"; exit 1; }
+            grep -q "PT_REGS_CCALL_PARM4" drivers/kernelsu/feature/selinux_hide.c \
+              || { echo "ERROR: attr 清洗没从 x3 取 value 指针"; exit 1; }
+            grep -q "ksu_gp_entry" drivers/kernelsu/feature/selinux_hide.c \
+              || { echo "ERROR: attr 清洗缺 entry handler"; exit 1; }
+            grep -q "ksu_gp_ret" drivers/kernelsu/feature/selinux_hide.c \
+              || { echo "ERROR: attr 清洗缺 return handler"; exit 1; }
+            grep -q "CONFIG_KRETPROBES" drivers/kernelsu/feature/selinux_hide.c \
+              || { echo "ERROR: attr 清洗没做 CONFIG_KRETPROBES 条件编译"; exit 1; }
+            # get_proc_task 是 inline，找它必然失败，不能再依赖
+            awk '/KSU_POLICY_SCRUB/,0' drivers/kernelsu/feature/selinux_hide.c \
+              | grep -q 'find_kernel_symbol_exact("get_proc_task")' \
+              && { echo "ERROR: 又去依赖 inline 的 get_proc_task，attr 会永远放弃"; exit 1; }
             awk '/KSU_POLICY_SCRUB/,0' drivers/kernelsu/feature/selinux_hide.c \
               | grep -q "current_uid().val < 10000" \
               || { echo "ERROR: attr 清洗没做 uid 判断，root 会看到假域名"; exit 1; }
             awk '/KSU_POLICY_SCRUB/,0' drivers/kernelsu/feature/selinux_hide.c \
               | grep -q "BUILD_BUG_ON(sizeof(KSU_ATTR_REAL) != sizeof(KSU_ATTR_FAKE));" \
               || { echo "ERROR: attr 清洗缺编译期长度校验"; exit 1; }
+            # 日志必须用 pr_err 且带 policy_scrub:/attr_scrub: 前缀，
+            # silence_logs.py 的 KEEP_MARKERS 才不会把它降成 pr_debug。
+            grep -q 'silence 白名单' /dev/null 2>/dev/null || true
+            grep -q 'pr_err("policy_scrub:' drivers/kernelsu/feature/selinux_hide.c \
+              || { echo "ERROR: policy scrub 的日志会被 silence_logs 降级，故障时看不到"; exit 1; }
+            grep -q 'pr_err("attr_scrub:' drivers/kernelsu/feature/selinux_hide.c \
+              || { echo "ERROR: attr scrub 的日志会被 silence_logs 降级"; exit 1; }
             # 前向声明必须在 install 调用之前，否则内核 -Werror=implicit-function-declaration 直接编译失败
             C1=$(grep -n "static void ksu_attr_scrub_install(void);" drivers/kernelsu/feature/selinux_hide.c | cut -d: -f1)
             # 不用 "\t"：grep 的 BRE 里它不是制表符，C2 会恒为空导致断言必误报。
@@ -1013,21 +1055,49 @@ jobs:
               echo "ERROR: ksu_attr_scrub_install 前向声明位置不对 (声明=$C1 调用=$C2)" >&2
               exit 1
             fi
-            echo "  attr/current 清洗已就位（声明 $C1 < 调用 $C2）"
+            echo "  attr/current 清洗已就位（声明 $C1 < 调用 $C2，security_getprocattr kretprobe）"
             grep -q "ksu_policy_scrub_install" drivers/kernelsu/feature/selinux_hide.h \
               || { echo "ERROR: policy scrub 声明没进 selinux_hide.h"; exit 1; }
-            grep -q '#include "feature/selinux_hide.h"' drivers/kernelsu/selinux/rules.c \
-              || { echo "ERROR: rules.c 没 include selinux_hide.h"; exit 1; }
-            # 调用必须落在 mutex_unlock 之后，early return 的路径才能走到
-            B6=$(grep -n 'mutex_unlock(&selinux_state.policy_mutex);' drivers/kernelsu/selinux/rules.c | head -1 | cut -d: -f1)
-            A6=$(grep -n 'ksu_policy_scrub_install();' drivers/kernelsu/selinux/rules.c | head -1 | cut -d: -f1)
-            if [ -z "$A6" ] || [ -z "$B6" ] || [ "$A6" -le "$B6" ]; then
-              echo "ERROR: policy scrub 调用位置不对 (A6=$A6 B6=$B6)，early return 会跳过" >&2
+            # 清洗现在挂在 selinux_hide 的开关里，而不是无条件挂到 apply_kernelsu_rules。
+            # 挂在 rules.c 里的话开关管不住，用户看到的现象就是「开关开了关了都一样」。
+            grep -q "KSU_SCRUB_HOOKS" drivers/kernelsu/feature/selinux_hide.c \
+              || { echo "ERROR: 清洗没挂进 selinux_hide 开关"; exit 1; }
+            E1=$(grep -n 'ksu_policy_scrub_install();' drivers/kernelsu/feature/selinux_hide.c | head -1 | cut -d: -f1)
+            if [ -z "$E1" ]; then
+              echo "ERROR: enable 里没调 policy scrub install" >&2
+              exit 1
+            fi
+            grep -qF 'ksu_policy_scrub_uninstall();' drivers/kernelsu/feature/selinux_hide.c \
+              || { echo "ERROR: unhook 里没调 policy scrub uninstall"; exit 1; }
+            if grep -q "ksu_policy_scrub_install" drivers/kernelsu/selinux/rules.c; then
+              echo "ERROR: rules.c 还在无条件挂 scrub，开关就管不住了" >&2
               exit 1
             fi
             test "$(grep -c 'KSU_POLICY_SCRUB' drivers/kernelsu/feature/selinux_hide.c)" = "1" \
               || { echo "ERROR: policy scrub 标记重复"; exit 1; }
-            echo "  policy 出口清洗已就位（$A6 > $B6，sel_policy_ops.open 已接管）"
+            echo "  policy 出口清洗已挂进开关（L$E1，sel_read_policy / sel_mmap_policy）"
+            # 开关必须真能开起来，否则一切白搭
+            grep -q "KSU_54_HARDEN" drivers/kernelsu/feature/selinux_hide.c \
+              || { echo "ERROR: 5.4 hardening 没打上，selinux_hide 仍然开不起来"; exit 1; }
+            grep -qF "sel_write_context" drivers/kernelsu/feature/selinux_hide.c \
+              || { echo "ERROR: write_op 没自建，enable 会 -ENOSYS"; exit 1; }
+            grep -qF "skip_write_op:" drivers/kernelsu/feature/selinux_hide.c \
+              || { echo "ERROR: 缺 skip_write_op 标签，goto 会编译失败"; exit 1; }
+            # 标签必须在 lsm hook 之前，否则会直接落到 unhook 里 return -ENOSYS
+            S1=$(grep -n "skip_write_op:" drivers/kernelsu/feature/selinux_hide.c | cut -d: -f1)
+            S2=$(grep -n "ret = ksu_lsm_hook(&selinux_setprocattr_hook);" drivers/kernelsu/feature/selinux_hide.c | head -1 | cut -d: -f1)
+            if [ -z "$S1" ] || [ -z "$S2" ] || [ "$S1" -ge "$S2" ]; then
+              echo "ERROR: skip_write_op 位置错 (标签=$S1 lsm_hook=$S2)，会直接落到 unhook" >&2
+              exit 1
+            fi
+            # kretprobe 需要的头文件必须补上，否则编译直接失败
+            grep -q "#include <linux/kprobes.h>" drivers/kernelsu/feature/selinux_hide.c \
+              || { echo "ERROR: 缺 linux/kprobes.h，kretprobe 编不过"; exit 1; }
+            grep -q "#include <asm/ptrace.h>" drivers/kernelsu/feature/selinux_hide.c \
+              || { echo "ERROR: 缺 asm/ptrace.h，PT_REGS_* 编不过"; exit 1; }
+            grep -qF "ksu_status_entry" drivers/kernelsu/feature/selinux_hide.c \
+              || { echo "ERROR: fake status 没改成 kretprobe"; exit 1; }
+            echo "  开关自愈已就位（write_op 自建 + status kretprobe）"
           fi
 
       - name: SUSFS Kconfig and defconfig
@@ -1972,14 +2042,14 @@ jobs:
           echo "=== 重打包（更新 kernel_size，搬移 ramdisk，注入 cmdline）==="
           OUT="artifacts/boot-${{ inputs.defconfig }}-${{ github.run_number }}.img"
           python3 pack_boot.py /tmp/boot_base.img "$K" "$OUT"
-          # cmdline 里必须有 force_feature=selinux_hide:0。
+          # cmdline 里必须有 force_feature=selinux_hide:1。
           # 少了它，管理器里「隐藏 SELinux 修改」一打开，子进程切域时
           # 被 selinux_setprocattr 那个 hook 伪造结果，真机表现就是
           #   CANNOT LINK EXECUTABLE "bash": library "libandroid-support.so" not found
           # 而关掉那个开关就恢复 —— 说明跟库和 SELinux 规则都没关系。
-          head -c 4096 "$OUT" | grep -q "force_feature=selinux_hide:0" \
-            || { echo "ERROR: cmdline 里没有 force_feature=selinux_hide:0"; exit 1; }
-          echo "  cmdline 校验通过：force_feature=selinux_hide:0"
+          head -c 4096 "$OUT" | grep -q "force_feature=selinux_hide:1" \
+            || { echo "ERROR: cmdline 里没有 force_feature=selinux_hide:1"; exit 1; }
+          echo "  cmdline 校验通过：force_feature=selinux_hide:1"
           echo "=== 产物 ==="
           ls -lh artifacts/*.img
 
