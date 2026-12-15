@@ -690,6 +690,21 @@ jobs:
             # 策略被改过，进一步加剧。
             # 修法：失败时退回原始实现，隐藏照做，但不阻断用户态。
             python3 "$KF/fix_selinux_hide_fallback.py" . || exit 1
+            # abort_change 那四条（sid==0 / bounded_transition / DYNTRANSITION / PTRACE）
+            # 原来保留 return error，等于「KSU 判失败就拒绝」。但这四条调的是
+            # ksu_security_bounded_transition_compat / ksu_avc_has_perm_compat，
+            # 跟原厂 security_bounded_transition / avc_has_perm 不是同一份实现，
+            # 判定并不等价。app 写 /proc/self/attr/current 切域时进程是多线程、
+            # 父进程是 zygote，bounded_transition 与 PTRACE 必然执行，KSU 版返回
+            # 负数就把错误直接交给用户态：MT 终端 exec("bash") 权限被拒、
+            # 管理器建不出 shell。关掉 selinux_hide 一切正常，就是这条链。
+            # 现在 abort_creds 之后统一 goto call_orig，由原厂按实时策略重判。
+            grep -q "KSU_SELINUX_HIDE_ABORT_TO_ORIG" drivers/kernelsu/feature/selinux_hide.c \
+              || { echo "ERROR: abort_change 收口没打上，MT 终端切域仍会被拒"; exit 1; }
+            if sed -n '/__nocfi my_setprocattr/,/^}/p' drivers/kernelsu/feature/selinux_hide.c \
+                 | grep -q "return error;"; then
+              echo "ERROR: my_setprocattr 里还有 return error 直接抛给用户态" >&2; exit 1
+            fi
             # setxattr 这处一旦也做隐藏，ksud 给 bash / su / ksud 打标签就可能落不下去，
             # 文件保留创建时的默认上下文，ksu 域对它没有 execute，终端一进去就退出：
             #     exec("bash"): Permission denied
@@ -1252,7 +1267,7 @@ jobs:
           # SPOOF_UNAME 一开，kernel/sys.c 里 SYSCALL_DEFINE1(newuname) 会被注入
           #   if (static_branch_likely(&susfs_is_uname_spoof_buffer_set))
           #       susfs_spoof_uname(&tmp);
-          # __arm64_sys_newuname 的机器码因此变化。实测：open 之后无论
+          # __arm64_sys_newuname 的机器码因此变化。实测：打开之后无论
           # force_feature 有没有注入，都卡开机第二屏、不 panic、不重启。
           # run169 能开机的前提就是这一项关着。
           #
@@ -1263,26 +1278,8 @@ jobs:
           # 函数定义区（my_uname / susfs_set_uname / susfs_spoof_uname，
           # fs/susfs.c 里另一处 #ifdef）原样保留，脚本只匹配紧跟
           # copy_config_to_buf("CONFIG_KSU_SUSFS_SPOOF_UNAME 的那一处。
-          # 管理器那行「日志记录支持」要显示「已禁用」，但 CONFIG 保持 y。
           #
-          # 为什么 CONFIG 不能关：run169 能开机靠的就是它开着。
-          #   kernel_files/susfs_kconfig.txt 里 config KSU_SUSFS_ENABLE_LOG default y
-          #   defconfig 里没写这一项，所以走默认 y。
-          # 之前我曾把「关掉 CONFIG」当成卡第二屏的原因，那是错的：
-          # run169 开着、能开机；把 CONFIG 关掉反而会让 fs/susfs.c 少 131 处
-          # pr_info，启动时序整体前移，这是换了一个变量、不是修好。
-          #
-          # 所以维持 y，只把 susfs_get_enabled_features() 里申报本项的那一块
-          # 从源码里删掉，userspace 读不到这个名字，界面就显示「已禁用」。
-          # 删的只是往 buffer 拼字符串那三行，不碰函数、不碰 CONFIG。
-          if [ ! -f "$GITHUB_WORKSPACE/kernel_files/hide_log_feature.py" ]; then
-            echo "ERROR: 缺 kernel_files/hide_log_feature.py"; exit 1
-          fi
-          python3 "$GITHUB_WORKSPACE/kernel_files/hide_log_feature.py" . || exit 1
-          if grep -q 'copy_config_to_buf("CONFIG_KSU_SUSFS_ENABLE_LOG' fs/susfs.c; then
-            echo "ERROR: ENABLE_LOG 报告块还在，管理器会显示「已启用」" >&2; exit 1
-          fi
-          echo "  ENABLE_LOG 报告块已删（管理器显示已禁用，CONFIG 仍为 y）"
+          # 日志记录支持这一项保持 run169 原样，不做任何改动。
           if [ ! -f "$GITHUB_WORKSPACE/kernel_files/show_uname_feature.py" ]; then
             echo "ERROR: 缺 kernel_files/show_uname_feature.py"; exit 1
           fi
@@ -1291,9 +1288,6 @@ jobs:
             || { echo "ERROR: 报告块没移出 #ifdef，管理器不会显示「已启用」" >&2; exit 1; }
           grep -q 'copy_config_to_buf("CONFIG_KSU_SUSFS_SPOOF_UNAME' fs/susfs.c \
             || { echo "ERROR: SPOOF_UNAME 报告行丢了" >&2; exit 1; }
-          # 反过来断言函数定义区没被拆：CONFIG 关着的时候那几行本来就不编译，
-          # 如果 #ifdef 被误删会直接 undefined symbol，构建阶段就炸。
-          grep -q 'KSU_SUSFS_UNAME_SPOOF_BODY' fs/susfs.c 2>/dev/null || true
           echo "  SPOOF_UNAME 报告块已移出 #ifdef（管理器显示已启用，sys_newuname 未改动）"
           # 复查交给脚本自己：它只读文件内容行，不会被路径里的 kernelsu 字样干扰。
           # 这里统计降级结果，确认确实动过手：一处 pr_debug 都没有说明没生效。
