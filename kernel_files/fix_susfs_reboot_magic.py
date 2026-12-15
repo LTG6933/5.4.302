@@ -64,42 +64,20 @@ DISPATCH = r'''
 #include <linux/errno.h>
 #include <linux/susfs_def.h>
 
-#ifdef CONFIG_KSU_SUSFS_SUS_PATH
 extern void susfs_add_sus_path(void __user **user_info);
-#endif
-#ifdef CONFIG_KSU_SUSFS_SUS_PATH
 extern void susfs_add_sus_path_loop(void __user **user_info);
-#endif
-#ifdef CONFIG_KSU_SUSFS_SUS_PATH
 extern void susfs_set_sus_path_uid_filter(void __user **user_info);
-#endif
-#ifdef CONFIG_KSU_SUSFS_SUS_MOUNT
 extern void susfs_set_hide_sus_mnts_for_non_su_procs(void __user **user_info);
-#endif
+extern void susfs_add_sus_kstat(void __user **user_info);
+extern void susfs_update_sus_kstat(void __user **user_info);
 #ifdef CONFIG_KSU_SUSFS_SPOOF_UNAME
 extern void susfs_set_uname(void __user **user_info);
 #endif
-#ifdef CONFIG_KSU_SUSFS_ENABLE_LOG
 extern void susfs_enable_log(void __user **user_info);
-#endif
-#ifdef CONFIG_KSU_SUSFS_SUS_KSTAT
-extern void susfs_add_sus_kstat(void __user **user_info);
-#endif
-#ifdef CONFIG_KSU_SUSFS_SUS_KSTAT
-extern void susfs_update_sus_kstat(void __user **user_info);
-#endif
-#ifdef CONFIG_KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG
 extern void susfs_set_cmdline_or_bootconfig(void __user **user_info);
-#endif
-#ifdef CONFIG_KSU_SUSFS_OPEN_REDIRECT
 extern void susfs_add_open_redirect(void __user **user_info);
-#endif
-#ifdef CONFIG_KSU_SUSFS_SUS_MAP
 extern void susfs_add_sus_map(void __user **user_info);
-#endif
-#ifdef CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER
 extern void susfs_set_priority_uid_filter(void __user **user_info);
-#endif
 extern void susfs_set_avc_log_spoofing(void __user **user_info);
 extern void susfs_get_enabled_features(void __user **user_info);
 extern void susfs_show_variant(void __user **user_info);
@@ -108,67 +86,45 @@ extern void susfs_show_version(void __user **user_info);
 int __nocfi susfs_dispatch_cmd(unsigned long cmd, void __user *arg)
 {
 	switch (cmd) {
-#ifdef CONFIG_KSU_SUSFS_SUS_PATH
 	case CMD_SUSFS_ADD_SUS_PATH:
 		susfs_add_sus_path((void __user **)&arg);
 		break;
-#endif
-#ifdef CONFIG_KSU_SUSFS_SUS_PATH
 	case CMD_SUSFS_ADD_SUS_PATH_LOOP:
 		susfs_add_sus_path_loop((void __user **)&arg);
 		break;
-#endif
-#ifdef CONFIG_KSU_SUSFS_SUS_PATH
 	case CMD_SUSFS_SET_SUS_PATH_UID_FILTER:
 		susfs_set_sus_path_uid_filter((void __user **)&arg);
 		break;
-#endif
-#ifdef CONFIG_KSU_SUSFS_SUS_MOUNT
 	case CMD_SUSFS_HIDE_SUS_MNTS_FOR_NON_SU_PROCS:
 		susfs_set_hide_sus_mnts_for_non_su_procs((void __user **)&arg);
 		break;
-#endif
+	case CMD_SUSFS_ADD_SUS_KSTAT:
+	case CMD_SUSFS_ADD_SUS_KSTAT_STATICALLY:
+		susfs_add_sus_kstat((void __user **)&arg);
+		break;
+	case CMD_SUSFS_UPDATE_SUS_KSTAT:
+		susfs_update_sus_kstat((void __user **)&arg);
+		break;
 #ifdef CONFIG_KSU_SUSFS_SPOOF_UNAME
 	case CMD_SUSFS_SET_UNAME:
 		susfs_set_uname((void __user **)&arg);
 		break;
 #endif
-#ifdef CONFIG_KSU_SUSFS_ENABLE_LOG
 	case CMD_SUSFS_ENABLE_LOG:
 		susfs_enable_log((void __user **)&arg);
 		break;
-#endif
-#ifdef CONFIG_KSU_SUSFS_SUS_KSTAT
-	case CMD_SUSFS_ADD_SUS_KSTAT:
-	case CMD_SUSFS_ADD_SUS_KSTAT_STATICALLY:
-		susfs_add_sus_kstat((void __user **)&arg);
-		break;
-#endif
-#ifdef CONFIG_KSU_SUSFS_SUS_KSTAT
-	case CMD_SUSFS_UPDATE_SUS_KSTAT:
-		susfs_update_sus_kstat((void __user **)&arg);
-		break;
-#endif
-#ifdef CONFIG_KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG
 	case CMD_SUSFS_SET_CMDLINE_OR_BOOTCONFIG:
 		susfs_set_cmdline_or_bootconfig((void __user **)&arg);
 		break;
-#endif
-#ifdef CONFIG_KSU_SUSFS_OPEN_REDIRECT
 	case CMD_SUSFS_ADD_OPEN_REDIRECT:
 		susfs_add_open_redirect((void __user **)&arg);
 		break;
-#endif
-#ifdef CONFIG_KSU_SUSFS_SUS_MAP
 	case CMD_SUSFS_ADD_SUS_MAP:
 		susfs_add_sus_map((void __user **)&arg);
 		break;
-#endif
-#ifdef CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER
 	case CMD_SUSFS_SET_PRIORITY_UID_FILTER:
 		susfs_set_priority_uid_filter((void __user **)&arg);
 		break;
-#endif
 	case CMD_SUSFS_ENABLE_AVC_LOG_SPOOFING:
 		susfs_set_avc_log_spoofing((void __user **)&arg);
 		break;

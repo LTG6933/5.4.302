@@ -59,26 +59,12 @@ import sys
 KEYWORDS = ('ksu', 'kernelsu', 'susfs')
 FILTER_BY_KEYWORD = False
 
-# 一级打印宏，按长度倒序，避免 pr_info_ratelimited 被 pr_info 抢先匹配。
-#
-# *_once 系列必须单列：它们不在 pr_info 的匹配范围里（正则带负向前瞻
-# (?<![A-Za-z0-9_])，pr_info_once 里的 pr_info 后面紧跟 _once，不会命中
-# 单独的 pr_info 规则）。漏掉就会原样打印。实测漏了两条，其中一条是
-#   drivers/kernelsu/extension/kpm.c:76
-#   pr_warn_once("extension/kpm: IO disabled: rebuild SukiSU with CONFIG_KPM=y");
-# 这句直接把 SukiSU 品牌名和 CONFIG_KPM 写进 dmesg。
+# 一级打印宏，按长度倒序，避免 pr_info_ratelimited 被 pr_info 抢先匹配
 FROM_MACROS = ('pr_info_ratelimited', 'pr_err_ratelimited',
                'pr_warn_ratelimited', 'pr_notice_ratelimited',
-               'pr_info_once', 'pr_warn_once', 'pr_err_once', 'pr_notice_once',
                'pr_info', 'pr_err', 'pr_warn', 'pr_notice')
 
-# fs/susfs.c 也要处理。它的 131 条打印走 SUSFS_LOGI/LOGE 宏，关掉
-# CONFIG_KSU_SUSFS_ENABLE_LOG 后已经是空宏，但那两个宏之外还有直接调用：
-#   fs/susfs.c:susfs_enable_log()
-#       pr_info("susfs: enable logging to kernel");
-#       pr_info("susfs: disable logging to kernel");
-# 这两条含 susfs 字样，且是裸 pr_info，不在宏里，只处理 drivers/kernelsu 会漏。
-TARGET_ROOTS = ('drivers/kernelsu', 'fs/susfs.c')
+TARGET_ROOTS = ('drivers/kernelsu',)
 
 SKIP_DIRS = ('/.git', '__pycache__', '/tests', '/test')
 
@@ -89,11 +75,6 @@ DEFINE_DEBUG_RE = re.compile(r'^\s*#\s*define\s+DEBUG\b', re.M)
 def iter_c_files(root):
     for base in TARGET_ROOTS:
         d = os.path.join(root, base)
-        # 单文件目标（fs/susfs.c）直接产出，不走 os.walk
-        if os.path.isfile(d):
-            if d.endswith('.c'):
-                yield d
-            continue
         if not os.path.isdir(d):
             continue
         for dirpath, _dirnames, filenames in os.walk(d):

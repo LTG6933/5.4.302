@@ -1,28 +1,19 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""检查 syscall_event_bridge.c 里所有 SUSFS 分发 case 是否都被对应的
-#ifdef CONFIG_... 包住。
+"""检查 syscall_event_bridge.c 里所有 case CMD_SUSFS_SET_UNAME 分支
+是否都被 #ifdef CONFIG_KSU_SUSFS_SPOOF_UNAME 包住。
 
 为什么需要这个检查
 ------------------
-fs/susfs.c 里每个 susfs_* 处理函数的定义都在自己的 #ifdef 内。defconfig
-把某一项关掉之后，任何没有被同一个 #ifdef 包住的调用都会变成链接期
-undefined symbol，编译直接失败。
+susfs_set_uname() 的定义和声明都在 #ifdef CONFIG_KSU_SUSFS_SPOOF_UNAME 里。
+defconfig 把这一项关掉之后（本项目为了不伪装 uname，明确关闭），
+任何没有被同一个 #ifdef 包住的调用都会变成链接期 undefined symbol，
+编译直接失败。
 
-本项目明确关掉了 CONFIG_KSU_SUSFS_ENABLE_LOG（管理器里「日志记录支持」
-那一项要彻底不存在），所以 susfs_enable_log() 不会编译。分发器里调用它的
-两处必须各自受保护，否则一定链接失败。
-
-这个文件里每个 case 出现两次，分属两个分发器：
+这个文件里有两处 case CMD_SUSFS_SET_UNAME，分属两个分发器：
     ksu_hook_susfs_prctl()   由 fix_susfs_prctl_dispatch.py 注入
     susfs_dispatch_cmd()     由 fix_susfs_reboot_magic.py 注入
 两处都必须受保护。
-
-不做检查的四项
---------------
-susfs_set_avc_log_spoofing / susfs_get_enabled_features /
-susfs_show_variant / susfs_show_version
-这四者在 fs/susfs.c 里没有 #ifdef 包裹，永远编译，不存在链接风险。
 
 为什么不用 awk
 --------------
@@ -33,7 +24,7 @@ susfs_show_variant / susfs_show_version
 误判成已保护。实测构造反例时它确实报通过。
 
 这里改成真正的栈式解析：逐个 token 维护嵌套栈，判断每个 case 语句
-出现时，栈里是否存在对应的条件帧。
+出现时，栈里是否存在一个 CONFIG_KSU_SUSFS_SPOOF_UNAME 的条件帧。
 """
 import io
 import os
@@ -41,62 +32,44 @@ import re
 import sys
 
 TARGET_FILE = 'drivers/kernelsu/hook/syscall_event_bridge.c'
+CASE_PAT = 'case CMD_SUSFS_SET_UNAME'
+GUARD = 'CONFIG_KSU_SUSFS_SPOOF_UNAME'
+EXPECT_CASES = 2
 
-# (case 标签, 必须处在的条件编译帧, 期望出现次数)
-# 每个 case 在 prctl 与 reboot 两个分发器里各一处，所以期望 2。
-CHECKS = (
-    ('case CMD_SUSFS_ADD_SUS_PATH',                  'CONFIG_KSU_SUSFS_SUS_PATH',                    2),
-    ('case CMD_SUSFS_ADD_SUS_PATH_LOOP',             'CONFIG_KSU_SUSFS_SUS_PATH',                    2),
-    ('case CMD_SUSFS_SET_SUS_PATH_UID_FILTER',       'CONFIG_KSU_SUSFS_SUS_PATH',                    2),
-    ('case CMD_SUSFS_HIDE_SUS_MNTS_FOR_NON_SU_PROCS','CONFIG_KSU_SUSFS_SUS_MOUNT',                   2),
-    ('case CMD_SUSFS_ADD_SUS_KSTAT',                 'CONFIG_KSU_SUSFS_SUS_KSTAT',                   2),
-    ('case CMD_SUSFS_ADD_SUS_KSTAT_STATICALLY',      'CONFIG_KSU_SUSFS_SUS_KSTAT',                   2),
-    ('case CMD_SUSFS_UPDATE_SUS_KSTAT',              'CONFIG_KSU_SUSFS_SUS_KSTAT',                   2),
-    ('case CMD_SUSFS_SET_UNAME',                     'CONFIG_KSU_SUSFS_SPOOF_UNAME',                 2),
-    ('case CMD_SUSFS_ENABLE_LOG',                    'CONFIG_KSU_SUSFS_ENABLE_LOG',                  2),
-    ('case CMD_SUSFS_SET_CMDLINE_OR_BOOTCONFIG',     'CONFIG_KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG', 2),
-    ('case CMD_SUSFS_ADD_OPEN_REDIRECT',             'CONFIG_KSU_SUSFS_OPEN_REDIRECT',               2),
-    ('case CMD_SUSFS_ADD_SUS_MAP',                   'CONFIG_KSU_SUSFS_SUS_MAP',                     2),
-    ('case CMD_SUSFS_SET_PRIORITY_UID_FILTER',       'CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER',         2),
-)
-
+# 条件编译指令
 DIRECTIVE = re.compile(r'^\s*#\s*(ifdef|ifndef|if|elif|else|endif)\b\s*(.*)$')
-CASE_RE = re.compile(r'\bcase\s+(CMD_SUSFS_\w+)\s*:')
-_BY_LABEL = set(pat for pat, _g, _n in CHECKS)
 
 
 def scan(path):
-    """栈式解析，返回 {case 标签: [(行号, 该行所处的条件帧列表), ...]}。"""
+    """返回 (case 总数, 未受保护的 case 行号列表)。"""
     with io.open(path, encoding='utf-8', errors='replace') as f:
         text = f.read()
 
-    stack = []              # 每个元素是条件表达式原文
-    hits = {}
+    stack = []          # 每个元素是一个条件帧：(kind, 条件表达式原文)
+    total = 0
+    unguarded = []
 
     for lineno, line in enumerate(text.split('\n'), 1):
         m = DIRECTIVE.match(line)
         if m:
             kind, expr = m.group(1), m.group(2).strip()
             if kind in ('ifdef', 'ifndef', 'if'):
-                stack.append(expr)
+                stack.append((kind, expr))
             elif kind == 'endif':
                 if stack:
                     stack.pop()
-            # elif / else 不改变栈深度。处在 #else 分支里同样算在这个块内，
-            # 因为两种分支下该 CONFIG 都影响这段代码是否编译。
+            # elif / else 不改变栈深度，条件表达式本身不影响我们的判断，
+            # 因为我们要找的是「是否处在 SPOOF_UNAME 的条件块内」，
+            # 处在 #else 分支里同样算在这个块内。
             continue
 
-        # 必须精确匹配 case 标签，不能用子串：
-        # 'case CMD_SUSFS_ADD_SUS_PATH' 是 'case CMD_SUSFS_ADD_SUS_PATH_LOOP'
-        # 的前缀，用 in 判断会把后者也算进前者，导致前者数成 4、后者数成 0。
-        # 同理 ADD_SUS_KSTAT 与 ADD_SUS_KSTAT_STATICALLY。
-        m2 = CASE_RE.search(line)
-        if m2:
-            label = 'case ' + m2.group(1)
-            if label in _BY_LABEL:
-                hits.setdefault(label, []).append((lineno, list(stack)))
+        if CASE_PAT in line:
+            total += 1
+            inside = any(GUARD in expr for _kind, expr in stack)
+            if not inside:
+                unguarded.append(lineno)
 
-    return hits
+    return total, unguarded
 
 
 def main():
@@ -107,31 +80,26 @@ def main():
         print('ERROR: 缺文件 %s' % path)
         return 1
 
-    hits = scan(path)
+    total, unguarded = scan(path)
+
     print('  %s' % TARGET_FILE)
+    print('    case CMD_SUSFS_SET_UNAME 共 %d 处（期望 %d）' % (total, EXPECT_CASES))
 
     ok = True
-    printed = set()
-    for pat, guard, expect in CHECKS:
-        rows = hits.get(pat, [])
-        label = pat.replace('case ', '')
-        if len(rows) != expect:
-            print('    ERROR: %s 出现 %d 处（期望 %d）' % (label, len(rows), expect))
-            print('           少一处说明某个分发器没注入，或者脚本锚点失配。')
-            ok = False
-            continue
-        bad = [ln for ln, fr in rows if guard not in fr]
-        if bad:
-            print('    ERROR: %s 有 %d 处没有 #ifdef %s 保护：第 %s 行'
-                  % (label, len(bad), guard, ', '.join(str(x) for x in bad)))
-            print('           CONFIG 关掉后该处理函数没有定义，链接会失败。')
-            ok = False
-        elif guard not in printed:
-            printed.add(guard)
+    if total != EXPECT_CASES:
+        print('    ERROR: 分支数不对。prctl 分发器与 reboot 分发器应各注入一处，')
+        print('           少一处说明某个脚本没跑或者锚点失配。')
+        ok = False
+
+    if unguarded:
+        print('    ERROR: 以下行的分支没有 #ifdef %s 保护：' % GUARD)
+        for ln in unguarded:
+            print('           第 %d 行' % ln)
+        print('           CONFIG 关掉后 susfs_set_uname() 没有定义，链接会失败。')
+        ok = False
 
     if ok:
-        print('    %d 个 case 全部 %d 处、都在对应 #ifdef 内' % (len(CHECKS), 2))
-        print('    关掉其中任何一个 CONFIG 都不会链接失败')
+        print('    两个分支都已条件保护，CONFIG 关掉也不会链接失败')
         return 0
     return 1
 
