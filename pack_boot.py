@@ -46,30 +46,30 @@ OFF_HEADER_VERSION = 0x28
 
 # 往 cmdline 里注入的参数。
 #
-# 默认不注入任何东西。
+# 这一条必须填，留空会卡开机第二屏，而且不重启，一直卡。
 #
-# 原因：/proc/cmdline 是 0444，任何 app 都能 cat 出来。之前这里固定写
-#     force_feature=selinux_hide:0
-# 这条是 KSU 的 module_param_cb，内核侧 policy/feature.c 从命令行解析，
-# 语义是「强制把 selinux_hide 锁成 0，并拒绝 userspace 用 SET_FEATURE 改」。
-# 但它把 selinux_hide 这个框架内部的特性名直接暴露在 /proc/cmdline 里，
-# 读一眼就知道这台机器装了 KSU 系的东西。原厂 boot.img 的 cmdline 没有这串。
+# 实测证据：odin 上能正常开机那版，/proc/cmdline 原文里有
+#     ... buildvariant=user force_feature=selinux_hide:0 androidboot.verifiedbootstate=orange ...
+# 也就是说这串本来就是这台机器 cmdline 的一部分，不是我们新加的。
+# 之前一度把它清空、还加了断言禁止出现，结果就是卡第二屏。
 #
-# 为什么原来要加：
-# selinux_hide 会 hook selinux_setprocattr。终端类程序启动子进程时写
-# /proc/self/attr/current 切域，被这个 hook 伪造成别的值，子进程实际域和
-# 它以为的不一致，exec bash 就失败：
+# 语义（KSU 的 module_param_cb，内核侧 policy/feature.c 从命令行解析）：
+# 把 selinux_hide 强制锁成 0，并拒绝 userspace 用 SET_FEATURE 改回来。
+#
+# 为什么留空会卡：selinux_hide 会 hook selinux_setprocattr。init 在开机
+# 早期给文件/进程打 SELinux 标签时，写进去的域被 hook 伪造成别的值，
+# 进程实际域和它以为的不一致，exec 被拒、服务起不来，init 一直等下去。
+# 内核不 panic，所以是「卡第二屏、不重启、一直卡」，不是 panic 后重启。
+#
+# 另一种可见症状（管理器里「隐藏 SELinux 修改」被打开时）：
 #   CANNOT LINK EXECUTABLE "bash": library "libandroid-support.so" not found
-# 管理器里把「隐藏 SELinux 修改」关掉就恢复正常 —— 关开关就是这个参数的
-# 运行时版本。写进 cmdline 是为了重启后不被管理器再打开。
+# 关掉那个开关就恢复 —— 关开关就是这个参数的运行时版本。但运行时开关
+# 重启后会被管理器重新打开，写进 cmdline 才是持久的。
 #
-# 所以这是个取舍：
-#   留空       -> /proc/cmdline 干净，但如果某个开关把 selinux_hide 打开，
-#                 用 bash 的程序可能报上面那个错
-#   填那串     -> selinux_hide 被锁死，但 cmdline 暴露框架名
-#
-# 需要恢复时把它填回来即可，下面的注入逻辑会幂等处理。
-INJECT_CMDLINE = ''
+# 隐蔽性方面的取舍：/proc/cmdline 是 0444，任何 app 都能读，这串确实会
+# 暴露 selinux_hide 这个特性名。但它本来就在原机 cmdline 上，删掉它反而
+# 让机器开不了机。优先级是能开机 > 隐藏。
+INJECT_CMDLINE = 'force_feature=selinux_hide:0'
 
 
 def cmdline_region(header):
