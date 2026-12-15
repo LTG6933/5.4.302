@@ -676,7 +676,7 @@ jobs:
           # shell。运行中手动打开不坏，因为启动期标签早已落盘。
           # feature 自动应用落在 post-fs-data 阶段，正好在启动期，所以重启必废。
           # 这里把启用延到 boot_completed，对齐手动打开那一刻。
-      - name: Integrate SukiSU-Nova (3/3 selinux_hide + kpm)
+      - name: Integrate SukiSU-Nova (3/3a selinux_hide + kpm)
         run: |
           set -e
           cd kernel
@@ -835,6 +835,15 @@ jobs:
               || { echo "ERROR: 失败回退没有六处"; exit 1; }
             echo "  selinux_hide 失败回退：三处已就位"
           fi
+      - name: Integrate SukiSU-Nova (3/3b fsnotify shim + version stamp)
+        run: |
+          set -e
+          cd kernel
+          KF="$GITHUB_WORKSPACE/kernel_files"
+          NOVA_SRC="${RUNNER_TEMP}/nova-src"
+          NOVA_SHA=$(git -C "$NOVA_SRC" rev-parse --short=8 HEAD 2>/dev/null || echo unknown)
+          NOVA_BR=$(git -C "$NOVA_SRC" rev-parse --abbrev-ref HEAD 2>/dev/null || echo unknown)
+          echo "  Nova 上游: $NOVA_SHA @ $NOVA_BR"
           # KPM 的 C 宏 CONFIG_KPM 只在 ifdef KBUILD_EXTMOD 里定义，即只有把
           # KSU 编成外部 .ko 才拿得到。我们是 CONFIG_KSU=y 编进 vmlinux，
           # 于是 extension/kpm.c 的两个入口全落到 #else：
@@ -962,7 +971,7 @@ jobs:
           echo "  Nova 文件数: $(find drivers/kernelsu -name '*.c' -o -name '*.h' | wc -l)"
           echo "  Nova SUSFS 开关数: $(grep -c '^config KSU_SUSFS' drivers/kernelsu/Kconfig)"
           grep -m1 "VERSION_BASE" drivers/kernelsu/Makefile || true
-      - name: SUSFS Kconfig and defconfig
+      - name: SUSFS Kconfig, cgroup and LTO
 
         # CONFIG_CFI_CLANG 决定 struct module 里有没有 cfi_check 这个指针：
         #     #ifdef CONFIG_CFI_CLANG
@@ -1125,6 +1134,13 @@ jobs:
             # 本树是 xiaomi_kernel_odin_bpf 的 exp/sukisu-nova，与移植作者的构建树
             # 不是同一棵，CRC 才可能对不上 —— 差异来自树不同，与版本号无关。
             # 所以这一项保持关闭，模块加载问题改从符号 CRC 对齐上解决。
+          fi
+      - name: SUSFS defconfig opts
+        run: |
+          set -e
+          cd kernel
+          DFC="arch/arm64/configs/${{ inputs.defconfig }}"
+          if [ -f "$DFC" ]; then
             if [ "${{ inputs.apply_ksu }}" = "true" ]; then
               # CONFIG 项与"是否覆盖文件"解耦：树内已集成 SUSFS 时，文件不覆盖但开关照开
               # KSU 基础项（任何情况都要）
@@ -1206,6 +1222,13 @@ jobs:
             sed -i '/^# CONFIG_MODULE_FORCE_LOAD is not set/d' "$DFC"
             echo '# CONFIG_MODULE_FORCE_LOAD is not set' >> "$DFC"
             for opt in $OPTS; do echo "$opt" >> "$DFC"; done
+          fi
+      - name: SUSFS defconfig finish
+        run: |
+          set -e
+          cd kernel
+          DFC="arch/arm64/configs/${{ inputs.defconfig }}"
+          if [ -f "$DFC" ]; then
             # profile 里明确不开的项，必须写 "# ... is not set"，否则 Kconfig 的
             # default y 会把它们重新打开，等于分层没生效。
             if [ "${{ inputs.apply_ksu }}" = "true" ] && [ "${{ inputs.apply_susfs }}" = "true" ]; then
