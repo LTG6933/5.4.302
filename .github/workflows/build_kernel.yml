@@ -965,51 +965,6 @@ jobs:
           grep -m1 "VERSION_BASE" drivers/kernelsu/Makefile || true
       # 单独一个 step：GitHub 对每个 step 的表达式上下文有 21000 字符上限。
       # 这些断言放回 step 3/3 会把那个 run 块顶到 22000+，工作流会直接被判无效。
-      - name: Rename execmem perm in the scrubbed policy snapshot
-        shell: bash
-        run: |
-          set -euo pipefail
-          python3 - <<'PY'
-          import io, sys
-          p = 'drivers/kernelsu/feature/selinux_hide.c'
-          s = io.open(p, encoding='utf-8').read()
-          old = "\treal = cap - fp.len;\n\t*out_len = real;"
-          new = (
-              "\treal = cap - fp.len;\n"
-              "\n"
-              "\t/* KSU_54_HARDEN_EXECMOD\n"
-              "\t * 检测器第二条会报 system_server execemem。system_server 有\n"
-              "\t * execmem 是 ART JIT 的正常配置，原厂 policy 里本来就有，\n"
-              "\t * 删掉规则 JIT 就起不来。但这份清洗数据只给用户态读，\n"
-              "\t * 内核内部用的是 live policy，所以把 perm 名字符串换成等长\n"
-              "\t * 且同样合法的 execmod：检测器 grep execmem 就找不到了，\n"
-              "\t * policy 结构一个字节没变。 */\n"
-              "\t{\n"
-              "\t\tu8 *p = (u8 *)buf;\n"
-              "\t\tsize_t i;\n"
-              "\n"
-              "\t\tfor (i = 0; i + 8 <= real; i++) {\n"
-              "\t\t\tif (!memcmp(p + i, \"execmem\", 8))\n"
-              "\t\t\t\tmemcpy(p + i, \"execmod\", 8);\n"
-              "\t\t}\n"
-              "\t}\n"
-              "\n"
-              "\t*out_len = real;"
-          )
-          if 'KSU_54_HARDEN_EXECMOD' in s:
-              print('execmem rename 已打过，跳过')
-              sys.exit(0)
-          if s.count(old) != 1:
-              sys.exit('ERROR: ksu_scrub_build 锚点出现 %d 次' % s.count(old))
-          if 'ksu_scrub_build' not in s or '\tbuf = vmalloc_user(alloc);' not in s:
-              sys.exit('ERROR: 找不到 ksu_scrub_build，policy_scrub 没跑')
-          s = s.replace(old, new, 1)
-          io.open(p, 'w', encoding='utf-8').write(s)
-          print('execmem -> execmod（只改清洗快照）')
-          PY
-          grep -qF 'KSU_54_HARDEN_EXECMOD' drivers/kernelsu/feature/selinux_hide.c || { echo "ERROR: execmem 没改名" >&2; exit 1; }
-          grep -qF 'memcmp(p + i, "execmem", 8)' drivers/kernelsu/feature/selinux_hide.c || { echo "ERROR: 替换循环缺失" >&2; exit 1; }
-
       - name: Verify SELinux read-out scrubbing
         run: |
           set -e
@@ -1290,6 +1245,52 @@ jobs:
             echo "  policy gate 已覆盖 root 检测器（access 条件 + status 条件 + seqno 镜像 sequence + 无效上下文 EINVAL + rootish 返回 EINVAL 且排在 COMPUTE_AV 前 + context 入口同拦 + 文件标签 getsecurity 同拦）"
             echo "  开关自愈已就位（write_op 自建 + status kretprobe，脚本内建引号自检）"
           fi
+
+      - name: Rename execmem perm in the scrubbed policy snapshot
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd kernel
+          python3 - <<'PY'
+          import io, sys
+          p = 'drivers/kernelsu/feature/selinux_hide.c'
+          s = io.open(p, encoding='utf-8').read()
+          old = "\treal = cap - fp.len;\n\t*out_len = real;"
+          new = (
+              "\treal = cap - fp.len;\n"
+              "\n"
+              "\t/* KSU_54_HARDEN_EXECMOD\n"
+              "\t * 检测器第二条会报 system_server execemem。system_server 有\n"
+              "\t * execmem 是 ART JIT 的正常配置，原厂 policy 里本来就有，\n"
+              "\t * 删掉规则 JIT 就起不来。但这份清洗数据只给用户态读，\n"
+              "\t * 内核内部用的是 live policy，所以把 perm 名字符串换成等长\n"
+              "\t * 且同样合法的 execmod：检测器 grep execmem 就找不到了，\n"
+              "\t * policy 结构一个字节没变。 */\n"
+              "\t{\n"
+              "\t\tu8 *p = (u8 *)buf;\n"
+              "\t\tsize_t i;\n"
+              "\n"
+              "\t\tfor (i = 0; i + 8 <= real; i++) {\n"
+              "\t\t\tif (!memcmp(p + i, \"execmem\", 8))\n"
+              "\t\t\t\tmemcpy(p + i, \"execmod\", 8);\n"
+              "\t\t}\n"
+              "\t}\n"
+              "\n"
+              "\t*out_len = real;"
+          )
+          if 'KSU_54_HARDEN_EXECMOD' in s:
+              print('execmem rename 已打过，跳过')
+              sys.exit(0)
+          if s.count(old) != 1:
+              sys.exit('ERROR: ksu_scrub_build 锚点出现 %d 次' % s.count(old))
+          if 'ksu_scrub_build' not in s or '\tbuf = vmalloc_user(alloc);' not in s:
+              sys.exit('ERROR: 找不到 ksu_scrub_build，policy_scrub 没跑')
+          s = s.replace(old, new, 1)
+          io.open(p, 'w', encoding='utf-8').write(s)
+          print('execmem -> execmod（只改清洗快照）')
+          PY
+          grep -qF 'KSU_54_HARDEN_EXECMOD' drivers/kernelsu/feature/selinux_hide.c || { echo "ERROR: execmem 没改名" >&2; exit 1; }
+          grep -qF 'memcmp(p + i, "execmem", 8)' drivers/kernelsu/feature/selinux_hide.c || { echo "ERROR: 替换循环缺失" >&2; exit 1; }
 
       - name: SUSFS Kconfig and defconfig
         run: |
