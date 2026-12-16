@@ -1530,7 +1530,7 @@ jobs:
                        '    }')
           if s.count(old_late2) != 1:
               sys.exit('ERROR: late_load 块锚点出现 %d 次' % s.count(old_late2))
-          s = s.replace(old_late2, """
+          s = s.replace(old_late2, r"""
               /* KSU_54_STOCK_STATUS_V2
                * 无条件覆盖成 stock 值，不看 ksu_late_loaded。
                *
@@ -1564,7 +1564,7 @@ jobs:
                      '}')
           if s.count(old_adv) != 1:
               sys.exit('ERROR: ksu_seqno_advance 锚点出现 %d 次' % s.count(old_adv))
-          s = s.replace(old_adv, """
+          s = s.replace(old_adv, r"""
           /* KSU_54_STOCK_SEQNO
            * avd.seqno 必须等于 latest_granting，它是固定值：
            * 同一次 policy 下重复查询的结果不应有任何变化。
@@ -1593,7 +1593,7 @@ jobs:
           old_perm = old_perm[:old_perm.index('KSU_LSM_HOOK_INIT(inode_permission, "selinux_inode_permission", my_selinux_inode_permission, 0);') + len('KSU_LSM_HOOK_INIT(inode_permission, "selinux_inode_permission", my_selinux_inode_permission, 0);')]
           if old_perm.count('my_selinux_inode_permission') != 2:
               sys.exit('ERROR: inode_permission LSM 块锚点异常')
-          s = s.replace(old_perm, """
+          s = s.replace(old_perm, r"""
           /* KSU_54_TEE_SAFE
            * 这条判据不能再用 LSM 替换来挂。
            *
