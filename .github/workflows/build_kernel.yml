@@ -1449,6 +1449,143 @@ jobs:
                     "    if (likely(current_uid().val < 10000)) {\n")
           s = s.replace(old_sp, new_sp, 1)
 
+
+          # ---- 8) inode_permission 层拒掉 access 的可写性 ----
+          old_hook = ('static struct ksu_lsm_hook selinux_inode_getsecurity_hook =' + chr(10) +
+                      '    KSU_LSM_HOOK_INIT(inode_getsecurity, "selinux_inode_getsecurity", my_inode_getsecurity, 0);' + chr(10))
+          if s.count(old_hook) != 1:
+              sys.exit('ERROR: getsecurity hook 定义锚点出现 %d 次' % s.count(old_hook))
+          new_hook = old_hook + """
+          /* KSU_54_ZYGOTE_GATE
+           * 文档原话：「本条的判定点是「应用 zygote 拥有访问 /sys/fs/selinux/access
+           * 的权限」」。它不需要真的写成功，只要 access("/sys/fs/selinux/access", W_OK)
+           * 返回 0 就够了。我一直在拦 write —— 那是查完之后的事。
+           *
+           * SEL_ACCESS 在 5.4 的 enum sel_inos 里是 6：
+           *   SEL_ROOT_INO=2, SEL_LOAD=3, SEL_ENFORCE=4, SEL_CONTEXT=5, SEL_ACCESS=6
+           * simple_fill_super() 里 inode->i_ino = i（数组索引），所以 access 的 i_ino 就是 6。
+           *
+           * 顺序很重要：先看 magic 和 i_ino，最后才 ksu_should_spoof()。
+           * inode_permission 是热路径，前两个判断是纯内存比较，命中率极低。
+           * su 域在 ksu_should_spoof 里被豁免，所以 su 自己的 avc 查询不受影响。
+           */
+          typedef typeof(((union security_list_options *)0)->inode_permission) inode_permission_fn;
+          static struct ksu_lsm_hook selinux_inode_permission_hook;
+
+          static int __nocfi my_selinux_inode_permission(struct inode *inode, int mask)
+          {
+              int ret;
+
+              ret = ((inode_permission_fn)selinux_inode_permission_hook.original)(inode, mask);
+              if (ret)
+                  return ret;
+              if (!(mask & MAY_WRITE))
+                  return ret;
+              if (!inode->i_sb || inode->i_sb->s_magic != 0xf97cff8cUL)
+                  return ret;
+              if (inode->i_ino != 6)
+                  return ret;
+              if (!ksu_should_spoof())
+                  return ret;
+              return -EACCES;
+          }
+
+          static struct ksu_lsm_hook selinux_inode_permission_hook =
+              KSU_LSM_HOOK_INIT(inode_permission, "selinux_inode_permission", my_selinux_inode_permission, 0);
+          """
+          s = s.replace(old_hook, new_hook, 1)
+
+          # 注册
+          old_reg = 'ksu_lsm_hook(&selinux_inode_getsecurity_hook);'
+          if s.count(old_reg) != 1:
+              sys.exit('ERROR: getsecurity 注册锚点出现 %d 次' % s.count(old_reg))
+          s = s.replace(old_reg, old_reg + chr(10) +
+              '    ksu_lsm_hook(&selinux_inode_permission_hook);' + chr(10) +
+              '    pr_info("selinux_hide: access permission gate ARMED (selinuxfs/access W_OK -> EACCES)' + chr(92) + 'n");', 1)
+
+          # 注销
+          old_un = 'ksu_lsm_unhook(&selinux_inode_getsecurity_hook);'
+          if s.count(old_un) != 1:
+              sys.exit('ERROR: getsecurity 注销锚点出现 %d 次' % s.count(old_un))
+          s = s.replace(old_un, old_un + chr(10) + '    ksu_lsm_unhook(&selinux_inode_permission_hook);', 1)
+
+          # ---- 9) status 页与 avd.seqno 回到 stock 语义 ----
+          old_late = ('#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 10, 0)' + chr(10) +
+                      '        new_status->sequence = 4;' + chr(10) +
+                      '        new_status->policyload = 1;' + chr(10) +
+                      '#else' + chr(10) +
+                      '        new_status->sequence = 0;' + chr(10) +
+                      '        new_status->policyload = 0;' + chr(10) +
+                      '#endif')
+          if s.count(old_late) != 1:
+              sys.exit('ERROR: late_load 分支锚点出现 %d 次' % s.count(old_late))
+          s = s.replace(old_late, """
+          /* KSU_54_STOCK_STATUS
+           * 原厂 5.4 开机后的 status 页是这三个数，一个都不能随便写：
+           *
+           *   security_load_policy():
+           *     seqno = ++state->ss->latest_granting;   // 0 -> 1
+           *     avc_ss_reset(avc, seqno);               // avd.seqno = 1
+           *     selinux_status_update_policyload(state, seqno):
+           *         status->sequence++;                 // 0 -> 1
+           *         status->policyload = seqno;         // = 1
+           *         status->sequence++;                 // 1 -> 2
+           *
+           * 所以 stock = sequence 2 / policyload 1 / avd.seqno 1。
+           * 三个数互不相等 —— avd.seqno 是 latest_granting，sequence 是
+           * 重载计数（每次 +2），拿它们互相比对是错的。
+           *
+           * 上游 Nova 在 late_load 的 5.4 分支写 0 / 0，两个都是异常值：
+           * 检测器那边 enforcing=1 却 policyload=0，等于「策略生效了但从未加载过」。
+           */
+          #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 10, 0)
+                  new_status->sequence = 4;
+                  new_status->policyload = 1;
+          #else
+                  new_status->sequence = 2;
+                  new_status->policyload = 1;
+          #endif
+          """.rstrip(chr(10)), 1)
+
+          old_adv = ('static inline u32 ksu_seqno_advance(void)' + chr(10) +
+                     '{' + chr(10) +
+                     '    struct selinux_kernel_status *st;' + chr(10) +
+                     chr(10) +
+                     '    ksu_seqno_mirror++;' + chr(10) +
+                     '    if (fake_status) {' + chr(10) +
+                     '        st = page_address(fake_status);' + chr(10) +
+                     '        if (st)' + chr(10) +
+                     '            st->sequence = ksu_seqno_mirror;' + chr(10) +
+                     '    }' + chr(10) +
+                     '    return ksu_seqno_mirror;' + chr(10) +
+                     '}')
+          if s.count(old_adv) != 1:
+              sys.exit('ERROR: ksu_seqno_advance 锚点出现 %d 次' % s.count(old_adv))
+          s = s.replace(old_adv, """
+          /* KSU_54_STOCK_SEQNO
+           * avd.seqno 必须等于 latest_granting，它是「固定值」：
+           * 同一次 policy 下，重复查询的结果不应该有任何变化。
+           *
+           * 原来这里每查一次就 +1，正好撞上文档那句
+           * 「seqno 不前进、回填不一致或重复查询结果变化即异常」里的
+           * 「重复查询结果变化」。真实内核不是这么走的 ——
+           * security_compute_av() 里就一句 avd->seqno = state->ss->latest_granting。
+           *
+           * 也不再回写 status 页的 sequence：那是重载计数，和 latest_granting
+           * 是两个独立变量，同步反而制造不一致。
+           */
+          static inline u32 ksu_seqno_advance(void)
+          {
+              return ksu_seqno_mirror;
+          }
+          """.rstrip(chr(10)), 1)
+
+          # mirror 初值 1（latest_granting），不再取 status.sequence
+          old_m = '    ksu_seqno_mirror = new_status->sequence;'
+          if s.count(old_m) != 1:
+              sys.exit('ERROR: ksu_seqno_mirror 赋值锚点出现 %d 次' % s.count(old_m))
+          s = s.replace(old_m, '    ksu_seqno_mirror = 1;   /* = latest_granting，不是 status.sequence */', 1)
+
           io.open(p, 'w', encoding='utf-8').write(s)
           print('zygote gate 打好：attr_scrub 换域判 + 加 ksu 域 + 解析 su sid')
           PY
