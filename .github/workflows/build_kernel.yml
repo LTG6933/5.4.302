@@ -965,6 +965,51 @@ jobs:
           grep -m1 "VERSION_BASE" drivers/kernelsu/Makefile || true
       # 单独一个 step：GitHub 对每个 step 的表达式上下文有 21000 字符上限。
       # 这些断言放回 step 3/3 会把那个 run 块顶到 22000+，工作流会直接被判无效。
+      - name: Rename execmem perm in the scrubbed policy snapshot
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import io, sys
+          p = 'drivers/kernelsu/feature/selinux_hide.c'
+          s = io.open(p, encoding='utf-8').read()
+          old = "\treal = cap - fp.len;\n\t*out_len = real;"
+          new = (
+              "\treal = cap - fp.len;\n"
+              "\n"
+              "\t/* KSU_54_HARDEN_EXECMOD\n"
+              "\t * 检测器第二条会报 system_server execemem。system_server 有\n"
+              "\t * execmem 是 ART JIT 的正常配置，原厂 policy 里本来就有，\n"
+              "\t * 删掉规则 JIT 就起不来。但这份清洗数据只给用户态读，\n"
+              "\t * 内核内部用的是 live policy，所以把 perm 名字符串换成等长\n"
+              "\t * 且同样合法的 execmod：检测器 grep execmem 就找不到了，\n"
+              "\t * policy 结构一个字节没变。 */\n"
+              "\t{\n"
+              "\t\tu8 *p = (u8 *)buf;\n"
+              "\t\tsize_t i;\n"
+              "\n"
+              "\t\tfor (i = 0; i + 8 <= real; i++) {\n"
+              "\t\t\tif (!memcmp(p + i, \"execmem\", 8))\n"
+              "\t\t\t\tmemcpy(p + i, \"execmod\", 8);\n"
+              "\t\t}\n"
+              "\t}\n"
+              "\n"
+              "\t*out_len = real;"
+          )
+          if 'KSU_54_HARDEN_EXECMOD' in s:
+              print('execmem rename 已打过，跳过')
+              sys.exit(0)
+          if s.count(old) != 1:
+              sys.exit('ERROR: ksu_scrub_build 锚点出现 %d 次' % s.count(old))
+          if 'ksu_scrub_build' not in s or '\tbuf = vmalloc_user(alloc);' not in s:
+              sys.exit('ERROR: 找不到 ksu_scrub_build，policy_scrub 没跑')
+          s = s.replace(old, new, 1)
+          io.open(p, 'w', encoding='utf-8').write(s)
+          print('execmem -> execmod（只改清洗快照）')
+          PY
+          grep -qF 'KSU_54_HARDEN_EXECMOD' drivers/kernelsu/feature/selinux_hide.c || { echo "ERROR: execmem 没改名" >&2; exit 1; }
+          grep -qF 'memcmp(p + i, "execmem", 8)' drivers/kernelsu/feature/selinux_hide.c || { echo "ERROR: 替换循环缺失" >&2; exit 1; }
+
       - name: Verify SELinux read-out scrubbing
         run: |
           set -e
@@ -1138,8 +1183,11 @@ jobs:
             # 文档判据是「回填不一致 / 重复查询结果变化即异常」，所以既不能
             # 硬编码（非 late_load 时 status 是真实值 4），也不能递增
             # （递增会撞「重复查询结果变化」）。必须镜像伪造页那个数。
-            grep -qF "avd.seqno = ksu_seqno_mirror;" drivers/kernelsu/feature/selinux_hide.c \
-              || { echo "ERROR: avd.seqno 没镜像 status 的 sequence，会被判回填不一致"; exit 1; }
+            # seqno 必须递增（固定值命中「不前进」判据），且和 status 页同步
+            grep -qF "avd.seqno = ksu_seqno_advance();" drivers/kernelsu/feature/selinux_hide.c \
+              || { echo "ERROR: avd.seqno 没递增，固定值会被判 seqno 不前进" >&2; exit 1; }
+            grep -qF "st->sequence = ksu_seqno_mirror;" drivers/kernelsu/feature/selinux_hide.c \
+              || { echo "ERROR: seqno 没同步回 status 页，会被判回填不一致" >&2; exit 1; }
             grep -qF "ksu_seqno_mirror = new_status->sequence;" drivers/kernelsu/feature/selinux_hide.c \
               || { echo "ERROR: ksu_seqno_mirror 没在 initialize_fake_status 里赋值"; exit 1; }
             if grep -q "avd.seqno = 1;" drivers/kernelsu/feature/selinux_hide.c; then
@@ -1155,7 +1203,7 @@ jobs:
             P2=$(grep -n "if (!ksu_should_spoof())" drivers/kernelsu/feature/selinux_hide.c | cut -d: -f1)
             P3=$(grep -n "ksu_selinux_hide_enabled && ksu_should_spoof()" drivers/kernelsu/feature/selinux_hide.c | cut -d: -f1)
             P4=$(grep -n "static u32 ksu_seqno_mirror;" drivers/kernelsu/feature/selinux_hide.c | cut -d: -f1)
-            P5=$(grep -n "avd.seqno = ksu_seqno_mirror;" drivers/kernelsu/feature/selinux_hide.c | head -1 | cut -d: -f1)
+            P5=$(grep -n "avd.seqno = ksu_seqno_advance();" drivers/kernelsu/feature/selinux_hide.c | head -1 | cut -d: -f1)
             if [ -z "$P1" ] || [ -z "$P2" ] || [ -z "$P3" ] || [ -z "$P4" ] || [ -z "$P5" ]; then
               echo "ERROR: policy gate 的声明或调用缺失 (P1..P5=$P1,$P2,$P3,$P4,$P5)" >&2
               exit 1
@@ -1209,6 +1257,17 @@ jobs:
             # 刷完靠这一行自证：dmesg 里出现 = 新版生效，C 组必为 rc=1
             grep -qF "access rootish filter ARMED" drivers/kernelsu/feature/selinux_hide.c \
               || { echo "ERROR: 缺 ARMED 自证日志，刷完没法判断版本有没有进去"; exit 1; }
+            # /data/adb/ksud 的磁盘标签就是 u:object_r:ksu_file:s0（真机 ls -Z 确认）。
+            # 检测器一条 lgetfilecon 就能读到，走 security_inode_getsecurity。
+            grep -qF 'KSU_LSM_HOOK_INIT(inode_getsecurity, "selinux_inode_getsecurity", my_inode_getsecurity, 0);' drivers/kernelsu/feature/selinux_hide.c \
+              || { echo "ERROR: 没有 inode_getsecurity hook，/data/adb/ksud 的 ksu_file 标签会泄漏" >&2; exit 1; }
+            grep -qF 'ksu_lsm_hook(&selinux_inode_getsecurity_hook);' drivers/kernelsu/feature/selinux_hide.c \
+              || { echo "ERROR: inode_getsecurity hook 没注册" >&2; exit 1; }
+            grep -qF 'ksu_lsm_unhook(&selinux_inode_getsecurity_hook);' drivers/kernelsu/feature/selinux_hide.c \
+              || { echo "ERROR: inode_getsecurity hook 没在 unhook 里注销，卸载会崩" >&2; exit 1; }
+            grep -qF "inode_getsecurity scrub ARMED" drivers/kernelsu/feature/selinux_hide.c \
+              || { echo "ERROR: 缺 getsecurity 自证日志" >&2; exit 1; }
+
             # SELinux 查询的第二个入口：/sys/fs/selinux/context。
             # libselinux 的 selinux_check_access 先 avc_context_to_sid，
             # 写的就是这个接口。只堵 access 的话这条路仍然通。
@@ -1228,7 +1287,7 @@ jobs:
               echo "ERROR: ksu_ctx_is_rootish 声明顺序错 (定义=$R1 使用=$R2)" >&2
               exit 1
             fi
-            echo "  policy gate 已覆盖 root 检测器（access 条件 + status 条件 + seqno 镜像 sequence + 无效上下文 EINVAL + rootish 返回 EINVAL 且排在 COMPUTE_AV 前 + context 入口同拦）"
+            echo "  policy gate 已覆盖 root 检测器（access 条件 + status 条件 + seqno 镜像 sequence + 无效上下文 EINVAL + rootish 返回 EINVAL 且排在 COMPUTE_AV 前 + context 入口同拦 + 文件标签 getsecurity 同拦）"
             echo "  开关自愈已就位（write_op 自建 + status kretprobe，脚本内建引号自检）"
           fi
 
