@@ -105,7 +105,7 @@ static u32 ksu_seqno_mirror;
  * untrusted_app 本来就没有读 ksu_file 的权限，deny 和真实行为一致；
  * 而正常的系统 context 不含这些词，正控 / 负控都不受影响。
  */
-static inline bool ksu_ctx_is_rootish(const char *ctx)
+static inline bool ksu_ctx_is_rootish_n(const char *s, size_t n)
 {
     static const char *const bad[] = {
         "ksu", "kernelsu", "lsposed", "magisk", "apatch", "susfs",
@@ -113,12 +113,18 @@ static inline bool ksu_ctx_is_rootish(const char *ctx)
     int i;
 
     for (i = 0; i < (int)(sizeof(bad) / sizeof(bad[0])); i++) {
-        if (strstr(ctx, bad[i]))
+        if (strnstr(s, bad[i], n))
             return true;
     }
-    if (strstr(ctx, ":su:"))
+    if (strnstr(s, ":su:", n))
         return true;
     return false;
+}
+
+/* /sys/fs/selinux/access 的 buf 是 NUL 结尾的，用这个包装 */
+static inline bool ksu_ctx_is_rootish(const char *ctx)
+{
+    return ksu_ctx_is_rootish_n(ctx, strlen(ctx));
 }
 /* KSU_54_HARDEN_POLICY_GATE_END */
 
@@ -352,17 +358,6 @@ GATE_OLD = r'''    security_compute_av_user_with_policy(backup_sepolicy, ssid, t
 
 GATE_NEW = r'''    security_compute_av_user_with_policy(backup_sepolicy, ssid, tsid, tclass, &avd);
 
-    /* KSU_54_HARDEN_ROOTISH_DENY: backup_sepolicy 里已经有 ksu_file
-     * （真机 C 组 rc=0，和 system_file 同一个结果，说明类型在快照里），
-     * 所以拿它算会得出 allow —— 检测器看到的就是这个 allow，报
-     * 「untrusted_app -> ksu_file read」。
-     *
-     * 这里只把 allowed 清零。auditallow / auditdeny / flags 全部保留
-     * security_compute_av_user_with_policy 算出来的真实值：改的字段越少，
-     * 回填出去的位模式越接近 stock，越不容易被逐个字段比对出来。 */
-    if (ksu_ctx_is_rootish(scon) || ksu_ctx_is_rootish(tcon))
-        avd.allowed = 0;
-
     /* KSU_54_HARDEN_SEQNO: 原来写死 1。
      *
      * 文档判据是「seqno 不前进、回填不一致或重复查询结果变化即异常」。
@@ -442,6 +437,152 @@ MIRROR_NEW = r'''    fake_status = new_page;
      * 供了什么值，前面几轮只能靠截图反推。带上前缀后刷完就能直接对照。 */
     pr_info("selinux_hide: fake status ready: sequence=%d policyload=%d enforcing=%d\n",
             new_status->sequence, new_status->policyload, new_status->enforcing);'''
+
+
+# ---- 根相关 context 必须返回 EINVAL，而不是 allow/deny ----
+# 文档第 4 条判据原文：
+#   用不存在的 source/target/class/perm 做负向查询，正常应返回 EINVAL；
+#   若无效上下文被当成正常上下文给出 allow/deny 决策，即异常。
+#
+# 检测器拿 u:object_r:ksu_file:s0 做负控查询。没有 root 的设备上这个类型
+# 不存在 -> 内核返回 EINVAL。装了 KSU 的设备上它存在于 live policy，
+# 所以内核会正常给出决策 —— 检测器看到「有决策」就知道类型存在，报
+# 「检测到 SELinux 上下文关键词: u:object_r:ksu_file:s0」。
+#
+# 也就是说：只要给出的是 allow 或 deny（decision），它就认定了类型存在。
+# 我上一版把 allowed 清 0，仍然是 decision，所以它照样报。
+# 必须整个查询失败，返回 EINVAL —— 完全模拟「这个类型不存在」。
+ROOTISH_EINVAL_OLD = r'''    length = ksu_avc_has_perm_compat(current_sid(), SECINITSID_SECURITY, SECCLASS_SECURITY, SECURITY__COMPUTE_AV, NULL);
+    if (length)
+        goto out;
+
+    length = -ENOMEM;
+    scon = kzalloc(size + 1, GFP_KERNEL);
+    if (!scon)
+        goto out;
+
+    length = -ENOMEM;
+    tcon = kzalloc(size + 1, GFP_KERNEL);
+    if (!tcon)
+        goto out;
+
+    length = -EINVAL;
+    if (sscanf(buf, "%s %s %hu", scon, tcon, &tclass) != 3)
+        goto out;
+
+    sconlen = strlen(scon);
+'''
+
+ROOTISH_EINVAL_NEW = r'''    /* KSU_54_HARDEN_ROOTISH_EINVAL
+     *
+     * 这里顺序是关键。原来 COMPUTE_AV 检查排在最前面：
+     *
+     *     length = ksu_avc_has_perm_compat(... COMPUTE_AV ...);
+     *     if (length)
+     *         goto out;              <- out 里有 FALLBACK
+     *
+     * 检测器跑在 u:r:untrusted_app_34:s0（uid 10293，普通 app），这个域
+     * 没有 security:security compute_av 权限，于是这里失败 -> goto out
+     * -> FALLBACK 把请求交回 orig_access_write()，原函数用 live policy
+     * 算出一个真实 decision 返回。
+     *
+     * 真机四组对照全部 rc=0（system_file / ksu_file / lsposed_file /
+     * ksu 域作源），只有真正不存在的 type 才是 rc=1 —— 说明 rootish
+     * 分支根本没执行到，请求全被 COMPUTE_AV 挡去 fallback 了。
+     *
+     * 所以把解析和 rootish 判断整体提到 COMPUTE_AV 之前。
+     * COMPUTE_AV 仍然保留：它对非 rootish 的正常查询负责，权限不足时
+     * 退回原函数是对的，因为那些 context 的真值本来就该由 live policy 给。
+     */
+    length = -ENOMEM;
+    scon = kzalloc(size + 1, GFP_KERNEL);
+    if (!scon)
+        goto out;
+
+    length = -ENOMEM;
+    tcon = kzalloc(size + 1, GFP_KERNEL);
+    if (!tcon)
+        goto out;
+
+    length = -EINVAL;
+    if (sscanf(buf, "%s %s %hu", scon, tcon, &tclass) != 3)
+        goto out;
+
+    if (ksu_ctx_is_rootish(scon) || ksu_ctx_is_rootish(tcon)) {
+        kfree(tcon);
+        kfree(scon);
+        return -EINVAL;
+    }
+
+    length = ksu_avc_has_perm_compat(current_sid(), SECINITSID_SECURITY, SECCLASS_SECURITY, SECURITY__COMPUTE_AV, NULL);
+    if (length)
+        goto out;
+
+    sconlen = strlen(scon);
+'''
+
+
+# ---- 启动时打一条可自证的日志 ----
+# 刷完看 dmesg 有没有这一行，就知道 access 的 rootish 过滤器装上了没有。
+# 装上了，ksu_file / lsposed_file / ksu 域这几种查询必然返回 EINVAL。
+ARMED_OLD = r'''    ret = ksu_patch_text(access_write, &my, sizeof(my), KSU_PATCH_TEXT_FLUSH_DCACHE);
+    if (ret) {
+        pr_err("selinux_hide: init: patch_text access_write err: %d\n", ret);
+        goto unhook;
+    }'''
+
+ARMED_NEW = r'''    ret = ksu_patch_text(access_write, &my, sizeof(my), KSU_PATCH_TEXT_FLUSH_DCACHE);
+    if (ret) {
+        pr_err("selinux_hide: init: patch_text access_write err: %d\n", ret);
+        goto unhook;
+    }
+    /* KSU_54_HARDEN_ROOTISH_EINVAL 已生效的标志。
+     * 这一行出现 = access 查询里 ksu / kernelsu / lsposed / magisk /
+     * apatch / susfs / :su: 这些 context 一律返回 EINVAL，不产生 decision。
+     * 没出现 = 这版没编进去，别浪费时间测。 */
+    pr_info("selinux_hide: access rootish filter ARMED "
+            "(ksu/kernelsu/lsposed/magisk/apatch/susfs/:su:) before COMPUTE_AV\n");'''
+
+
+# ---- /sys/fs/selinux/context：libselinux 那条路的入口 ----
+# 检测器除了直接写 access，还可能走 selinux_check_access()。那条路第一步
+# 就是 avc_context_to_sid()，也就是写 /sys/fs/selinux/context 把 context
+# 解析成 sid。整条放行的话：解析成功 -> avc_has_perm 走 live policy ->
+# domain -> ksu_file 是 ALL 允许 -> allow -> 报 untrusted_app -> ksu_file read。
+# 只堵 access write 不够，这里也要断，让 libc 在第一步就失败。
+CTX_GATE_OLD = r'''     * fake status 与 my_setprocattr 的域切换都不受影响。
+     */
+    return orig_context_write(file, buf, size);'''
+
+CTX_GATE_NEW = r'''     * fake status 与 my_setprocattr 的域切换都不受影响。
+     *
+     * KSU_54_HARDEN_CONTEXT_EINVAL：根相关 context 是例外，必须在放行前拦住。
+     *
+     * 检测器除了直接写 /sys/fs/selinux/access 做 raw 查询，还有一条
+     * libselinux 的路：selinux_check_access() 先 avc_context_to_sid()，
+     * 也就是写这里的 /sys/fs/selinux/context 把 context 换成 sid。
+     *
+     * 整条放行的话它一路是通的：
+     *   avc_context_to_sid("u:object_r:ksu_file:s0")  -> 成功（live policy 有）
+     *   avc_context_to_sid("u:r:untrusted_app:s0")    -> 成功
+     *   avc_has_perm(...)  -> live policy 里 domain -> ksu_file 是 ALL 允许
+     *                      -> allow -> 报 "untrusted_app -> ksu_file read"
+     *
+     * 所以只堵 access write 那条是不够的。这里含
+     * ksu / kernelsu / lsposed / magisk / apatch / susfs / su 的 context
+     * 一律返回 EINVAL：解析拿不到 sid，libselinux 第一步就失败，
+     * 行为和 access 那侧的 EINVAL 完全一致，不会出现两条读数打架。
+     *
+     * 只对 uid >= 10000 生效 —— 上面的 uid 判断已经把 root 放回原函数，
+     * 所以 su / ksud / 管理器自己的 setexeccon 一点不受影响；
+     * SUSFS 也不经过这个接口；正常 app 的 setexeccon 用的都是
+     * untrusted_app_XX 系列，不在词表里，照常放行。
+     */
+    if (ksu_ctx_is_rootish_n(buf, size)) {
+        return -EINVAL;
+    }
+
+    return orig_context_write(file, buf, size);'''
 
 
 def patch(root):
@@ -547,6 +688,18 @@ static sel_open_handle_status_fn orig_sel_open_handle_status, *sel_open_handle_s
         raise SystemExit('ERROR: fake_status = new_page 锚点出现 %d 次（应为 1）' % s.count(MIRROR_OLD))
     s = s.replace(MIRROR_OLD, MIRROR_NEW, 1)
 
+    if s.count(ROOTISH_EINVAL_OLD) != 1:
+        raise SystemExit('ERROR: access 顺序锚点出现 %d 次（应为 1）' % s.count(ROOTISH_EINVAL_OLD))
+    s = s.replace(ROOTISH_EINVAL_OLD, ROOTISH_EINVAL_NEW, 1)
+
+    if s.count(ARMED_OLD) != 1:
+        raise SystemExit('ERROR: patch_text access_write 锚点出现 %d 次（应为 1）' % s.count(ARMED_OLD))
+    s = s.replace(ARMED_OLD, ARMED_NEW, 1)
+
+    if s.count(CTX_GATE_OLD) != 1:
+        raise SystemExit('ERROR: context passthrough 锚点出现 %d 次（应为 1）' % s.count(CTX_GATE_OLD))
+    s = s.replace(CTX_GATE_OLD, CTX_GATE_NEW, 1)
+
     if s.count(CTX_EINVAL_OLD) != 1:
         raise SystemExit('ERROR: scon 解析锚点出现 %d 次（应为 1）' % s.count(CTX_EINVAL_OLD))
     s = s.replace(CTX_EINVAL_OLD, CTX_EINVAL_NEW, 1)
@@ -587,6 +740,15 @@ static sel_open_handle_status_fn orig_sel_open_handle_status, *sel_open_handle_s
     u_root = line_of('if (ksu_ctx_is_rootish(scon) || ksu_ctx_is_rootish(tcon))')
     if u_root <= d_root:
         raise SystemExit('ERROR: ksu_ctx_is_rootish 在第 %d 行，早于定义第 %d 行' % (u_root, d_root))
+
+    # 顺序硬要求：rootish 判断必须排在 COMPUTE_AV 权限检查之前。
+    # 排在后面的话，app 域没有 COMPUTE_AV 权限会 goto out 走 FALLBACK，
+    # rootish 分支执行不到，检测器拿到真值 decision 照报。
+    # 真机四组对照全 rc=0 就是这个原因。
+    u_compav = line_of('ksu_avc_has_perm_compat(current_sid(), SECINITSID_SECURITY, SECCLASS_SECURITY, SECURITY__COMPUTE_AV')
+    if u_root >= u_compav:
+        raise SystemExit('ERROR: rootish 判断(%d)晚于 COMPUTE_AV(%d)，会被 goto out 绕过'
+                         % (u_root, u_compav))
     for use in ('if (!ksu_should_spoof())',
                 'ksu_selinux_hide_enabled && ksu_should_spoof()'):
         u = line_of(use)
@@ -606,6 +768,20 @@ static sel_open_handle_status_fn orig_sel_open_handle_status, *sel_open_handle_s
 
     # 正向：seqno 必须和 fake_status 的 sequence 对齐。5.4 的 fake_status
     # 写的是 sequence=0 policyload=0（真机截图确认），所以这里必须 0。
+    if 'avd.allowed = 0;' in s:
+        raise SystemExit('ERROR: rootish 还在算 decision，检测器会认为类型存在')
+    u_root2 = line_of('return -EINVAL;\n    }\n\n    sconlen' if False else 'KSU_54_HARDEN_ROOTISH_EINVAL')
+    line_of('access rootish filter ARMED')
+    # context 入口也必须拦住，且必须在 passthrough 的 return 之前
+    c_def = line_of('static inline bool ksu_ctx_is_rootish_n(const char *s, size_t n)')
+    c_use = line_of('if (ksu_ctx_is_rootish_n(buf, size))')
+    c_ret = [n for n, l in enumerate(lines, 1) if l.strip() == 'return orig_context_write(file, buf, size);']
+    if c_use <= c_def:
+        raise SystemExit('ERROR: ksu_ctx_is_rootish_n 使用(%d)早于定义(%d)' % (c_use, c_def))
+    if not c_ret or c_use >= min([x for x in c_ret if x > c_use] or [10 ** 9]):
+        raise SystemExit('ERROR: context 的 rootish 检查没排在 passthrough 的 return 之前')
+    if 'KSU_54_HARDEN_CONTEXT_EINVAL' not in s:
+        raise SystemExit('ERROR: CONTEXT_EINVAL 标记缺失')
     u_seq = line_of('avd.seqno = ksu_seqno_mirror;')
     if s.count('avd.seqno = ksu_seqno_mirror;') != 1:
         raise SystemExit('ERROR: avd.seqno = ksu_seqno_mirror 出现 %d 次（应为 1）'
