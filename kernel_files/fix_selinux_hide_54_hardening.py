@@ -69,11 +69,38 @@ SPOOF_HELPER = r'''/* KSU_54_HARDEN_POLICY_GATE
  * 改成只放行 init(tgid 1) 和 system_server(uid 1000) —— 这两个是真的要靠
  * selinuxfs 干活的；其余所有进程（含 root 的检测器）统一拿伪造视图。
  */
+/* 真机 ps -Z -A：Zygisk Next 的 zn-nsdaemon 跑在 u:r:ksu:s0、UID 0。
+ * 检测器在 app_zygote 里（u:r:zygote:s0、UID 0），原来按 uid < 10000
+ * 一律放行，于是它读到真实的 u:r:ksu:s0。这里改成按域判：
+ * 只有 su 自己的 setexeccon 必须放行，azy 其它 UID 0 进程照样伪造。 */
+/* 和下面 task_sid_obj 等价，但必须先定义：ksu_should_spoof 在它之前。
+ * cred_sid 是 security/selinux/include/objsec.h 的宏，直接取
+ * cred->security->sid，不需要 rcu_read_lock 之外的任何东西。 */
+static inline u32 ksu_task_sid(const struct task_struct *task)
+{
+    u32 sid;
+
+    /* 不能用 cred_sid()：它是本文件后面才定义的 static inline，
+     * 这里用了就是「定义晚于使用」。objsec.h 的 selinux_cred() 在
+     * include 处就可见，语义完全一样（cred->security + blob offset）。 */
+    rcu_read_lock();
+    sid = selinux_cred(__task_cred(task))->sid;
+    rcu_read_unlock();
+    return sid;
+}
+
+static u32 ksu_su_sid __read_mostly;
+
 static inline bool ksu_should_spoof(void)
 {
     if (current->tgid == 1)
         return false;
     if (current_uid().val == 1000)
+        return false;
+    /* 只豁免 su 域：su -c 启动时要 setexeccon("u:r:su:s0")，
+     * 拦掉它会让 su 起不来。zygote 域的检测器 UID 也是 0，
+     * 不能因为 uid 相同就一起放行。 */
+    if (ksu_su_sid && ksu_task_sid(current) == ksu_su_sid)
         return false;
     return true;
 }
