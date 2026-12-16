@@ -1527,10 +1527,21 @@ jobs:
           # 这里统计降级结果，确认确实动过手：一处 pr_debug 都没有说明没生效。
           D=$(grep -rc "pr_debug(" drivers/kernelsu --include=*.c 2>/dev/null | awk -F: '{s+=$2} END{print s+0}')
           echo "  降级为 pr_debug 的打印: $D 处"
-          # 全量模式（FILTER_BY_KEYWORD=False）实测 646 处。门槛定 600 留余量，
-          # 低于它就说明脚本退回了按关键词过滤的老行为，那样 KernelSU: 前缀
-          # 那批打印会全部漏网 —— 真机 dmesg 里剩下的 10 条就是这么来的。
-          test "$D" -ge "600" || { echo "ERROR: 只降级了 $D 处（预期 600+），静音没生效"; exit 1; }
+          # 全量模式（FILTER_BY_KEYWORD=False）实测 646 处。门槛定 540 留余量：
+          # 低于它就说明脚本退回了按关键词过滤的老行为（那种只剩两百上下），
+          # 那样 KernelSU: 前缀那批打印会全部漏网 —— 真机 dmesg 里剩下的
+          # 10 条就是这么来的。
+          #
+          # 为什么从 600 降到 540：KEEP_MARKERS 现在多了 'selinux_hide:'，
+          # selinux_hide.c 里那十几条 pr_info / pr_err 故意不降级，
+          # 于是总数从 646 落到 588。原来硬编码 600 会把这次正常行为判成失败。
+          test "$D" -ge "540" || { echo "ERROR: 只降级了 $D 处（预期 540+），静音没生效"; exit 1; }
+          # 反向确认：selinux_hide: 那批必须没被降级。降了的话真机 dmesg 里
+          # write_op 拼没拼上、access_write 有没有 patch 成功全都看不到。
+          grep -q 'pr_info("selinux_hide: write_op built' drivers/kernelsu/feature/selinux_hide.c \
+            || { echo "ERROR: selinux_hide: 的日志被降级了，真机排查会瞎"; exit 1; }
+          grep -q 'pr_info("selinux_hide: access_write' drivers/kernelsu/feature/selinux_hide.c \
+            || { echo "ERROR: access_write 的日志被降级了"; exit 1; }
           # SUSFS 那 131 条也必须已经变成空宏
           if [ -f fs/susfs.c ]; then
             grep -q "define SUSFS_LOGI(fmt, ...)$" fs/susfs.c \
