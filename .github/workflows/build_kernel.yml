@@ -755,7 +755,7 @@ jobs:
             # 对不上，app 拿它去 setexeccon 必失败，exec 随即被拒，报 error=13。
             # 只要算得出来就会返回错的结果，所以「失败才回退」救不了，得整条放行。
             python3 "$KF/fix_selinux_hide_context_passthrough.py" .
-          python3 "$KF/fix_selinux_hide_54_hardening.py" . || exit 1
+            python3 "$KF/fix_selinux_hide_54_hardening.py" . || exit 1
             grep -q "KSU_SELINUX_HIDE_CONTEXT_PASSTHROUGH" drivers/kernelsu/feature/selinux_hide.c \
               || { echo "ERROR: context 放行没插进去"; exit 1; }
             A3=$(grep -n "KSU_SELINUX_HIDE_CONTEXT_PASSTHROUGH" drivers/kernelsu/feature/selinux_hide.c | cut -d: -f1)
@@ -2066,14 +2066,12 @@ jobs:
             K=/tmp/Image
           fi
           echo "=== 重打包（更新 kernel_size，搬移 ramdisk，注入 cmdline）==="
-          python3 pack_boot.py /tmp/boot_base.img "$K" "$OUT"
-          # 打包或校验失败时把已写出的坏包删掉，免得留在 artifacts/ 里
-          # 被 if: always() 的上传步骤发出去（run 185 就是这么发出去的）。
-          # 用 EXIT trap + 成功标志：脚本正常走完才置 PACK_OK=1，
-          # 中途任何 exit 1 都会让它保持 0，从而删掉半成品。
+          # OUT 必须在调用 pack_boot.py 之前就定好，否则传进去的是空字符串，
+          # python 会报 FileNotFoundError: [Errno 2] No such file or directory: ''
           OUT="artifacts/boot-${{ inputs.defconfig }}-${{ github.run_number }}.img"
           PACK_OK=0
           trap 'if [ "$PACK_OK" != "1" ]; then rm -f "$OUT"; echo "  [cleanup] 未通过校验，已删除 $OUT"; fi' EXIT
+          python3 pack_boot.py /tmp/boot_base.img "$K" "$OUT"
           # pack_boot.py 自己注入的必须是 :1，这里先确认，
           # 免得像上次那样 workflow 校验 :1 而脚本注入 :0 打起来。
           grep -qF "INJECT_CMDLINE = 'force_feature=selinux_hide:1'" pack_boot.py \
