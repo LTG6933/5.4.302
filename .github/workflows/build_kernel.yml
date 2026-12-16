@@ -2038,10 +2038,16 @@ jobs:
 
       - name: Pack boot.img
         if: ${{ inputs.boot_base_url != '' }}
-        # 底板链接填错、失效、或者 GitHub 改了跳转，都不该连累已经编好的
-        # Image 和 AnyKernel3 zip。这一步失败只说明 boot.img 没做出来，
-        # 后面的 Upload artifacts 仍然照常执行。
-        continue-on-error: true
+        # 原来这里写 continue-on-error: true，本意是"底板链接失效不该连累
+        # 已经编好的 Image"。但它有个副作用：pack_boot.py 在校验之前就把
+        # boot.img 写出去了，校验失败时那个坏包照样留在 artifacts/ 里，
+        # 后面的 Upload artifacts 是 if: always()，会把它一起上传 ——
+        # run 185 就是这么把一个 cmdline 还是 selinux_hide:0 的包发出去的。
+        #
+        # 改成 false：打包或 cmdline 校验一失败，整个 job 直接红掉，
+        # 拿不到可下载的 boot.img，就不会有人刷到错的东西。
+        # Image 和 AnyKernel3 zip 是前面独立的两步，不受这里影响。
+        continue-on-error: false
         run: |
           set -e
           echo "=== 下载底板 boot.img ==="
@@ -2060,8 +2066,18 @@ jobs:
             K=/tmp/Image
           fi
           echo "=== 重打包（更新 kernel_size，搬移 ramdisk，注入 cmdline）==="
-          OUT="artifacts/boot-${{ inputs.defconfig }}-${{ github.run_number }}.img"
           python3 pack_boot.py /tmp/boot_base.img "$K" "$OUT"
+          # 打包或校验失败时把已写出的坏包删掉，免得留在 artifacts/ 里
+          # 被 if: always() 的上传步骤发出去（run 185 就是这么发出去的）。
+          # 用 EXIT trap + 成功标志：脚本正常走完才置 PACK_OK=1，
+          # 中途任何 exit 1 都会让它保持 0，从而删掉半成品。
+          OUT="artifacts/boot-${{ inputs.defconfig }}-${{ github.run_number }}.img"
+          PACK_OK=0
+          trap 'if [ "$PACK_OK" != "1" ]; then rm -f "$OUT"; echo "  [cleanup] 未通过校验，已删除 $OUT"; fi' EXIT
+          # pack_boot.py 自己注入的必须是 :1，这里先确认，
+          # 免得像上次那样 workflow 校验 :1 而脚本注入 :0 打起来。
+          grep -qF "INJECT_CMDLINE = 'force_feature=selinux_hide:1'" pack_boot.py \
+            || { echo "ERROR: pack_boot.py 的 INJECT_CMDLINE 不是 selinux_hide:1"; exit 1; }
           # cmdline 里必须有 force_feature=selinux_hide:1。
           # 少了它，管理器里「隐藏 SELinux 修改」一打开，子进程切域时
           # 被 selinux_setprocattr 那个 hook 伪造结果，真机表现就是
@@ -2070,6 +2086,7 @@ jobs:
           head -c 4096 "$OUT" | grep -q "force_feature=selinux_hide:1" \
             || { echo "ERROR: cmdline 里没有 force_feature=selinux_hide:1"; exit 1; }
           echo "  cmdline 校验通过：force_feature=selinux_hide:1"
+          PACK_OK=1
           echo "=== 产物 ==="
           ls -lh artifacts/*.img
 
