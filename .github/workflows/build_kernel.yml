@@ -1187,13 +1187,48 @@ jobs:
               grep -q "\"$W\"" drivers/kernelsu/feature/selinux_hide.c \
                 || { echo "ERROR: 判死词表里少了 $W"; exit 1; }
             done
+            # rootish 必须整个查询失败返回 EINVAL，不能算出一个 decision。
+            # 文档第 4 条判据：无效上下文被当成正常上下文给出 allow/deny
+            # 决策即异常 —— 检测器就是靠「有没有 decision」判断类型存不存在。
+            grep -A6 "if (ksu_ctx_is_rootish(scon) || ksu_ctx_is_rootish(tcon))" drivers/kernelsu/feature/selinux_hide.c \
+              | grep -q "return -EINVAL" \
+              || { echo "ERROR: rootish 分支没返回 EINVAL，检测器会认为 ksu_file 类型存在"; exit 1; }
+            if grep -q "avd.allowed = 0;" drivers/kernelsu/feature/selinux_hide.c; then
+              echo "ERROR: rootish 还在算 decision，必须整条 EINVAL" >&2
+              exit 1
+            fi
+            # rootish 判断必须排在 COMPUTE_AV 之前。排在后面会被
+            # goto out 的 FALLBACK 绕过 —— app 域没有 compute_av 权限，
+            # 真机四组对照全 rc=0 就是这个原因。
+            Q1=$(grep -n "if (ksu_ctx_is_rootish(scon) || ksu_ctx_is_rootish(tcon))" drivers/kernelsu/feature/selinux_hide.c | head -1 | cut -d: -f1)
+            Q2=$(grep -n "SECURITY__COMPUTE_AV" drivers/kernelsu/feature/selinux_hide.c | head -1 | cut -d: -f1)
+            if [ -z "$Q1" ] || [ -z "$Q2" ] || [ "$Q1" -ge "$Q2" ]; then
+              echo "ERROR: rootish 判断($Q1)没有排在 COMPUTE_AV($Q2) 之前，会被 FALLBACK 绕过" >&2
+              exit 1
+            fi
+            # 刷完靠这一行自证：dmesg 里出现 = 新版生效，C 组必为 rc=1
+            grep -qF "access rootish filter ARMED" drivers/kernelsu/feature/selinux_hide.c \
+              || { echo "ERROR: 缺 ARMED 自证日志，刷完没法判断版本有没有进去"; exit 1; }
+            # SELinux 查询的第二个入口：/sys/fs/selinux/context。
+            # libselinux 的 selinux_check_access 先 avc_context_to_sid，
+            # 写的就是这个接口。只堵 access 的话这条路仍然通。
+            grep -qF "if (ksu_ctx_is_rootish_n(buf, size))" drivers/kernelsu/feature/selinux_hide.c \
+              || { echo "ERROR: context 入口没堵，libc 那条路还能解析出 ksu_file 的 sid" >&2; exit 1; }
+            C1=$(grep -n "if (ksu_ctx_is_rootish_n(buf, size))" drivers/kernelsu/feature/selinux_hide.c | head -1 | cut -d: -f1)
+            C2=$(sed -n "/^static ssize_t my_write_context/,/^}/p" drivers/kernelsu/feature/selinux_hide.c \
+                 | grep -n "return orig_context_write(file, buf, size);" | tail -1 | cut -d: -f1)
+            C0=$(grep -n "^static ssize_t my_write_context" drivers/kernelsu/feature/selinux_hide.c | cut -d: -f1)
+            if [ -z "$C1" ] || [ -z "$C2" ] || [ "$((C1 - C0))" -ge "$((C2 - 1))" ]; then
+              echo "ERROR: context 的 rootish 检查没有排在 passthrough 之前（C1=$C1 C2=$C2 C0=$C0）" >&2
+              exit 1
+            fi
             R1=$(grep -n "static inline bool ksu_ctx_is_rootish(const char \*ctx)" drivers/kernelsu/feature/selinux_hide.c | cut -d: -f1)
             R2=$(grep -n "if (ksu_ctx_is_rootish(scon) || ksu_ctx_is_rootish(tcon))" drivers/kernelsu/feature/selinux_hide.c | cut -d: -f1)
             if [ -z "$R1" ] || [ -z "$R2" ] || [ "$R1" -ge "$R2" ]; then
               echo "ERROR: ksu_ctx_is_rootish 声明顺序错 (定义=$R1 使用=$R2)" >&2
               exit 1
             fi
-            echo "  policy gate 已覆盖 root 检测器（access 条件 + status 条件 + seqno 镜像 sequence + 无效上下文返回 EINVAL + rootish 判死）"
+            echo "  policy gate 已覆盖 root 检测器（access 条件 + status 条件 + seqno 镜像 sequence + 无效上下文 EINVAL + rootish 返回 EINVAL 且排在 COMPUTE_AV 前 + context 入口同拦）"
             echo "  开关自愈已就位（write_op 自建 + status kretprobe，脚本内建引号自检）"
           fi
 
