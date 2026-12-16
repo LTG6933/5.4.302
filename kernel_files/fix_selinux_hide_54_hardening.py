@@ -585,6 +585,109 @@ CTX_GATE_NEW = r'''     * fake status 与 my_setprocattr 的域切换都不受�
     return orig_context_write(file, buf, size);'''
 
 
+# ---- /data/adb/ksud 的磁盘标签：getfilecon 入口 ----
+# 真机 ls -Z：
+#   u:object_r:ksu_file:s0      /data/adb/ksud
+# 检测器只要对它做一次 lgetfilecon() 就拿到这个字符串。这条路由
+# security_inode_getsecurity 出去，走的是 getxattr("security.selinux")，
+# 不需要 root。前面六条入口都堵了它还照报，就是从这里漏的。
+GETSEC_OLD = r'''static struct ksu_lsm_hook selinux_inode_setxattr_hook =
+    KSU_LSM_HOOK_INIT(inode_setxattr, "selinux_inode_setxattr", my_inode_setxattr, 0);'''
+
+GETSEC_NEW = r'''static struct ksu_lsm_hook selinux_inode_setxattr_hook =
+    KSU_LSM_HOOK_INIT(inode_setxattr, "selinux_inode_setxattr", my_inode_setxattr, 0);
+
+/* KSU_54_HARDEN_GETSECURITY
+ * /data/adb/ksud 的磁盘标签是 u:object_r:ksu_file:s0。检测器一条
+ * lgetfilecon("/data/adb/ksud") 就能读到，走的是这个 hook，
+ * 不需要 root。拿到类型名之后它再拼 "untrusted_app -> ksu_file read"。
+ *
+ * 这里只检查返回的字符串，不碰 inode 结构、不依赖 objsec.h 的布局，
+ * 所以内核 ABI 变化不会把这里搞崩。
+ * su 域（uid 0）不受影响 —— ksu_should_spoof() 对 uid 0 返回 false，
+ * 自己 ls -Z 仍然看得到标签。 */
+typedef typeof(((union security_list_options *)0)->inode_getsecurity) inode_getsecurity_fn;
+
+static struct ksu_lsm_hook selinux_inode_getsecurity_hook;
+
+static int __nocfi my_inode_getsecurity(struct inode *inode, const char *name, void **buffer, bool alloc)
+{
+    int ret;
+
+    ret = ((inode_getsecurity_fn)selinux_inode_getsecurity_hook.original)(inode, name, buffer, alloc);
+
+    if (ret > 0 && buffer && *buffer && ksu_should_spoof()) {
+        if (strnstr((char *)*buffer, "ksu_file", ret) || strnstr((char *)*buffer, "lsposed_file", ret))
+            return -EINVAL;
+    }
+    return ret;
+}
+
+static struct ksu_lsm_hook selinux_inode_getsecurity_hook =
+    KSU_LSM_HOOK_INIT(inode_getsecurity, "selinux_inode_getsecurity", my_inode_getsecurity, 0);'''
+
+GETSEC_REG_OLD = r'''    ret = ksu_lsm_hook(&selinux_inode_setxattr_hook);
+    if (ret) {
+        pr_err("selinux_hide: init: selinux_inode_setxattr_hook err: %d\n", ret);
+        goto unhook;
+    }'''
+
+GETSEC_REG_NEW = r'''    ret = ksu_lsm_hook(&selinux_inode_setxattr_hook);
+    if (ret) {
+        pr_err("selinux_hide: init: selinux_inode_setxattr_hook err: %d\n", ret);
+        goto unhook;
+    }
+
+    ret = ksu_lsm_hook(&selinux_inode_getsecurity_hook);
+    if (ret) {
+        pr_err("selinux_hide: init: selinux_inode_getsecurity_hook err: %d\n", ret);
+        goto unhook;
+    }
+    /* 刷完靠这一行自证：dmesg 出现 = 文件标签这条路也堵上了 */
+    pr_info("selinux_hide: inode_getsecurity scrub ARMED (ksu_file/lsposed_file)\n");'''
+
+GETSEC_UNHOOK_OLD = "    ksu_lsm_unhook(&selinux_inode_setxattr_hook);"
+
+GETSEC_UNHOOK_NEW = r'''    ksu_lsm_unhook(&selinux_inode_setxattr_hook);
+    ksu_lsm_unhook(&selinux_inode_getsecurity_hook);'''
+
+
+# ---- access seqno 必须前进，且和 status 页同步 ----
+# 文档判据：seqno 不前进、回填不一致、重复查询结果变化，任一条都算异常。
+# 固定一个值 -> 两次查询读数相同 -> 命中「不前进」。
+# 改成每次递增，同时把 status 页的 sequence 写成同一个值，
+# 「前进」和「一致」就同时满足了。
+# helper 必须定义在 my_write_access 之前（用点在 481 行附近），
+# 而它要读 fake_status。所以把 fake_status 的定义也一起提前到
+# ksu_seqno_mirror 旁边，原来那处定义删掉。
+SEQNO_ADV_OLD = "static u32 ksu_seqno_mirror;"
+
+SEQNO_ADV_NEW = r'''static u32 ksu_seqno_mirror;
+
+static struct page *fake_status = NULL;
+
+/* KSU_54_HARDEN_SEQNO_ADVANCE: 见上方说明。
+ * 每查一次 +1，并把 status 页的 sequence 同步成同一个值。 */
+static inline u32 ksu_seqno_advance(void)
+{
+    struct selinux_kernel_status *st;
+
+    ksu_seqno_mirror++;
+    if (fake_status) {
+        st = page_address(fake_status);
+        if (st)
+            st->sequence = ksu_seqno_mirror;
+    }
+    return ksu_seqno_mirror;
+}'''
+
+# 原来那处定义，删掉以免重复
+SEQNO_DUP_OLD = "\nstatic struct page *fake_status = NULL;\n"
+SEQNO_DUP_NEW = "\n"
+
+SEQNO_CALL_OLD = "    avd.seqno = ksu_seqno_mirror;"
+SEQNO_CALL_NEW = "    avd.seqno = ksu_seqno_advance();"
+
 def patch(root):
     path = os.path.join(root, HIDE_C)
     s = read(path)
@@ -700,6 +803,32 @@ static sel_open_handle_status_fn orig_sel_open_handle_status, *sel_open_handle_s
         raise SystemExit('ERROR: context passthrough 锚点出现 %d 次（应为 1）' % s.count(CTX_GATE_OLD))
     s = s.replace(CTX_GATE_OLD, CTX_GATE_NEW, 1)
 
+    if s.count(GETSEC_OLD) != 1:
+        raise SystemExit('ERROR: setxattr hook 定义锚点出现 %d 次' % s.count(GETSEC_OLD))
+    s = s.replace(GETSEC_OLD, GETSEC_NEW, 1)
+
+    if s.count(GETSEC_REG_OLD) != 1:
+        raise SystemExit('ERROR: setxattr hook 注册锚点出现 %d 次' % s.count(GETSEC_REG_OLD))
+    s = s.replace(GETSEC_REG_OLD, GETSEC_REG_NEW, 1)
+
+    # 顺序：先把原来那处 fake_status 定义删掉，再把定义搬到
+    # ksu_seqno_mirror 旁边。反过来做的话新增的那处也会被当成「原来那处」。
+    if s.count(SEQNO_DUP_OLD) != 1:
+        raise SystemExit('ERROR: 原来那处 fake_status 定义出现 %d 次（应为 1）' % s.count(SEQNO_DUP_OLD))
+    s = s.replace(SEQNO_DUP_OLD, SEQNO_DUP_NEW, 1)
+
+    if s.count(SEQNO_ADV_OLD) != 1:
+        raise SystemExit('ERROR: ksu_seqno_mirror 定义出现 %d 次（应为 1）' % s.count(SEQNO_ADV_OLD))
+    s = s.replace(SEQNO_ADV_OLD, SEQNO_ADV_NEW, 1)
+
+    if s.count(SEQNO_CALL_OLD) != 1:
+        raise SystemExit('ERROR: avd.seqno 锚点出现 %d 次' % s.count(SEQNO_CALL_OLD))
+    s = s.replace(SEQNO_CALL_OLD, SEQNO_CALL_NEW, 1)
+
+    if s.count(GETSEC_UNHOOK_OLD) != 1:
+        raise SystemExit('ERROR: setxattr unhook 锚点出现 %d 次' % s.count(GETSEC_UNHOOK_OLD))
+    s = s.replace(GETSEC_UNHOOK_OLD, GETSEC_UNHOOK_NEW, 1)
+
     if s.count(CTX_EINVAL_OLD) != 1:
         raise SystemExit('ERROR: scon 解析锚点出现 %d 次（应为 1）' % s.count(CTX_EINVAL_OLD))
     s = s.replace(CTX_EINVAL_OLD, CTX_EINVAL_NEW, 1)
@@ -782,10 +911,27 @@ static sel_open_handle_status_fn orig_sel_open_handle_status, *sel_open_handle_s
         raise SystemExit('ERROR: context 的 rootish 检查没排在 passthrough 的 return 之前')
     if 'KSU_54_HARDEN_CONTEXT_EINVAL' not in s:
         raise SystemExit('ERROR: CONTEXT_EINVAL 标记缺失')
-    u_seq = line_of('avd.seqno = ksu_seqno_mirror;')
-    if s.count('avd.seqno = ksu_seqno_mirror;') != 1:
-        raise SystemExit('ERROR: avd.seqno = ksu_seqno_mirror 出现 %d 次（应为 1）'
-                         % s.count('avd.seqno = ksu_seqno_mirror;'))
+
+    # getfilecon 那条路：/data/adb/ksud 的磁盘标签就是 ksu_file
+    if s.count('KSU_LSM_HOOK_INIT(inode_getsecurity, "selinux_inode_getsecurity", my_inode_getsecurity, 0);') != 1:
+        raise SystemExit('ERROR: inode_getsecurity hook 定义缺失或重复')
+    if s.count('ksu_lsm_hook(&selinux_inode_getsecurity_hook);') != 1:
+        raise SystemExit('ERROR: inode_getsecurity hook 没注册')
+    if s.count('ksu_lsm_unhook(&selinux_inode_getsecurity_hook);') != 1:
+        raise SystemExit('ERROR: inode_getsecurity hook 没在 unhook 里注销，模块卸载会崩')
+    if s.count('inode_getsecurity scrub ARMED') != 1:
+        raise SystemExit('ERROR: 缺 getsecurity 自证日志')
+
+    if 'avd.seqno = 1;' in s:
+        raise SystemExit('ERROR: 出现硬编码 seqno')
+    d_adv = line_of('static inline u32 ksu_seqno_advance(void)')
+    u_seq = line_of('avd.seqno = ksu_seqno_advance();')
+    if d_adv >= u_seq:
+        raise SystemExit('ERROR: ksu_seqno_advance 定义(%d)晚于使用(%d)，编译会报隐式声明' % (d_adv, u_seq))
+    if 'static struct page *fake_status = NULL;' not in s:
+        raise SystemExit('ERROR: fake_status 定义丢了')
+    if s.count('avd.seqno = ksu_seqno_advance();') != 1:
+        raise SystemExit('ERROR: avd.seqno 没改成递增，固定值会命中 seqno 不前进判据')
     if 'avd.seqno = ksu_access_seqno_next();' in s:
         raise SystemExit('ERROR: seqno 还是递增，和 status 对不上')
     # 只需定义在引用之前。赋值点（initialize_fake_status 里）在源码靠后是对的，
