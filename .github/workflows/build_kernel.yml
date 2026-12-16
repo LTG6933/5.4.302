@@ -1134,22 +1134,28 @@ jobs:
             # 只匹配完整语句，注释里提到旧写法不算残留
             grep -q "ksu_selinux_hide_enabled && current_uid().val >= 10000" drivers/kernelsu/feature/selinux_hide.c \
               && { echo "ERROR: fake status 还留着 uid>=10000 条件"; exit 1; }
-            # access 查询回填的 seqno 必须前进，常量 1 会被判「不前进」
-            grep -qF "avd.seqno = ksu_access_seqno_next();" drivers/kernelsu/feature/selinux_hide.c \
-              || { echo "ERROR: avd.seqno 还是常量，春秋会判 seqno 不前进"; exit 1; }
+            # access 回填的 seqno 必须和 /sys/fs/selinux/status 的 sequence 相等。
+            # 文档判据是「回填不一致 / 重复查询结果变化即异常」，所以既不能
+            # 硬编码（非 late_load 时 status 是真实值 4），也不能递增
+            # （递增会撞「重复查询结果变化」）。必须镜像伪造页那个数。
+            grep -qF "avd.seqno = ksu_seqno_mirror;" drivers/kernelsu/feature/selinux_hide.c \
+              || { echo "ERROR: avd.seqno 没镜像 status 的 sequence，会被判回填不一致"; exit 1; }
+            grep -qF "ksu_seqno_mirror = new_status->sequence;" drivers/kernelsu/feature/selinux_hide.c \
+              || { echo "ERROR: ksu_seqno_mirror 没在 initialize_fake_status 里赋值"; exit 1; }
             if grep -q "avd.seqno = 1;" drivers/kernelsu/feature/selinux_hide.c; then
               echo "ERROR: 还有 avd.seqno = 1 残留" >&2
               exit 1
             fi
-            # backup_sepolicy 为 NULL 时不能解引用，也不能返回让检测器起疑的 errno
-            grep -qF "#include <linux/atomic.h>" drivers/kernelsu/feature/selinux_hide.c \
-              || { echo "ERROR: 缺 linux/atomic.h，atomic_t 编不过"; exit 1; }
+            if grep -q "avd.seqno = ksu_access_seqno_next();" drivers/kernelsu/feature/selinux_hide.c; then
+              echo "ERROR: seqno 还在递增，和 status 的 sequence 对不上" >&2
+              exit 1
+            fi
             # 声明顺序：ksu_should_spoof 必须定义在所有用处之前
             P1=$(grep -n "static inline bool ksu_should_spoof(void)" drivers/kernelsu/feature/selinux_hide.c | cut -d: -f1)
             P2=$(grep -n "if (!ksu_should_spoof())" drivers/kernelsu/feature/selinux_hide.c | cut -d: -f1)
             P3=$(grep -n "ksu_selinux_hide_enabled && ksu_should_spoof()" drivers/kernelsu/feature/selinux_hide.c | cut -d: -f1)
-            P4=$(grep -n "static inline u32 ksu_access_seqno_next(void)" drivers/kernelsu/feature/selinux_hide.c | cut -d: -f1)
-            P5=$(grep -n "avd.seqno = ksu_access_seqno_next();" drivers/kernelsu/feature/selinux_hide.c | cut -d: -f1)
+            P4=$(grep -n "static u32 ksu_seqno_mirror;" drivers/kernelsu/feature/selinux_hide.c | cut -d: -f1)
+            P5=$(grep -n "avd.seqno = ksu_seqno_mirror;" drivers/kernelsu/feature/selinux_hide.c | head -1 | cut -d: -f1)
             if [ -z "$P1" ] || [ -z "$P2" ] || [ -z "$P3" ] || [ -z "$P4" ] || [ -z "$P5" ]; then
               echo "ERROR: policy gate 的声明或调用缺失 (P1..P5=$P1,$P2,$P3,$P4,$P5)" >&2
               exit 1
@@ -1170,7 +1176,24 @@ jobs:
             grep -A14 "security_context_to_sid_with_policy(backup_sepolicy, tcon, tconlen" drivers/kernelsu/feature/selinux_hide.c \
               | grep -q "return -EINVAL" \
               || { echo "ERROR: tcontext 解析失败会落 fallback"; exit 1; }
-            echo "  policy gate 已覆盖 root 检测器（access 条件 + status 条件 + seqno 递增 + 无效上下文返回 EINVAL）"
+            # 真机实测：system_file rc=0 / zzz_no_such_type rc=1(EINVAL) /
+            # ksu_file rc=0 —— 最后一条说明 backup_sepolicy 里就有这个类型，
+            # 靠它算不出 deny。必须按 context 名字判死。
+            grep -qF "ksu_ctx_is_rootish" drivers/kernelsu/feature/selinux_hide.c \
+              || { echo "ERROR: 缺 ksu_ctx_is_rootish，ksu_file 仍会算出 allow"; exit 1; }
+            grep -qF "if (ksu_ctx_is_rootish(scon) || ksu_ctx_is_rootish(tcon))" drivers/kernelsu/feature/selinux_hide.c \
+              || { echo "ERROR: my_write_access 没按名字判 deny"; exit 1; }
+            for W in ksu lsposed magisk apatch susfs; do
+              grep -q "\"$W\"" drivers/kernelsu/feature/selinux_hide.c \
+                || { echo "ERROR: 判死词表里少了 $W"; exit 1; }
+            done
+            R1=$(grep -n "static inline bool ksu_ctx_is_rootish(const char \*ctx)" drivers/kernelsu/feature/selinux_hide.c | cut -d: -f1)
+            R2=$(grep -n "if (ksu_ctx_is_rootish(scon) || ksu_ctx_is_rootish(tcon))" drivers/kernelsu/feature/selinux_hide.c | cut -d: -f1)
+            if [ -z "$R1" ] || [ -z "$R2" ] || [ "$R1" -ge "$R2" ]; then
+              echo "ERROR: ksu_ctx_is_rootish 声明顺序错 (定义=$R1 使用=$R2)" >&2
+              exit 1
+            fi
+            echo "  policy gate 已覆盖 root 检测器（access 条件 + status 条件 + seqno 镜像 sequence + 无效上下文返回 EINVAL + rootish 判死）"
             echo "  开关自愈已就位（write_op 自建 + status kretprobe，脚本内建引号自检）"
           fi
 
