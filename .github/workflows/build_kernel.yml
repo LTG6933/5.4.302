@@ -1509,48 +1509,51 @@ jobs:
               sys.exit('ERROR: getsecurity 注销锚点出现 %d 次' % s.count(old_un))
           s = s.replace(old_un, old_un + chr(10) + '    ksu_lsm_unhook(&selinux_inode_permission_hook);', 1)
 
-          # ---- 9) status 页与 avd.seqno 回到 stock 语义 ----
-          old_late = ('#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 10, 0)' + chr(10) +
-                      '        new_status->sequence = 4;' + chr(10) +
-                      '        new_status->policyload = 1;' + chr(10) +
-                      '#else' + chr(10) +
-                      '        new_status->sequence = 0;' + chr(10) +
-                      '        new_status->policyload = 0;' + chr(10) +
-                      '#endif')
-          if s.count(old_late) != 1:
-              sys.exit('ERROR: late_load 分支锚点出现 %d 次' % s.count(old_late))
-          s = s.replace(old_late, """
-          /* KSU_54_STOCK_STATUS
-           * 原厂 5.4 开机后的 status 页是这三个数，一个都不能随便写：
-           *
-           *   security_load_policy():
-           *     seqno = ++state->ss->latest_granting;   // 0 -> 1
-           *     avc_ss_reset(avc, seqno);               // avd.seqno = 1
-           *     selinux_status_update_policyload(state, seqno):
-           *         status->sequence++;                 // 0 -> 1
-           *         status->policyload = seqno;         // = 1
-           *         status->sequence++;                 // 1 -> 2
-           *
-           * 所以 stock = sequence 2 / policyload 1 / avd.seqno 1。
-           * 三个数互不相等 —— avd.seqno 是 latest_granting，sequence 是
-           * 重载计数（每次 +2），拿它们互相比对是错的。
-           *
-           * 上游 Nova 在 late_load 的 5.4 分支写 0 / 0，两个都是异常值：
-           * 检测器那边 enforcing=1 却 policyload=0，等于「策略生效了但从未加载过」。
-           */
+
+
+          # ---- 10) status 页与 avd.seqno 回到 stock 语义 ----
+          old_late2 = ('    if (ksu_late_loaded) {' + chr(10) +
+                       '        // In late_load mode the loader may have reloaded sepolicy before us,' + chr(10) +
+                       '        // so the captured page is not stock. Serve what a stock boot ends' + chr(10) +
+                       '        // with instead: creation sentinel below 6.10, one load plus one' + chr(10) +
+                       '        // setenforce above.' + chr(10) +
+                       '#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 10, 0)' + chr(10) +
+                       '        new_status->sequence = 4;' + chr(10) +
+                       '        new_status->policyload = 1;' + chr(10) +
+                       '#else' + chr(10) +
+                       '        new_status->sequence = 0;' + chr(10) +
+                       '        new_status->policyload = 0;' + chr(10) +
+                       '#endif' + chr(10) +
+                       '        if (!new_status->enforcing) {' + chr(10) +
+                       '            new_status->enforcing = 1;' + chr(10) +
+                       '        }' + chr(10) +
+                       '    }')
+          if s.count(old_late2) != 1:
+              sys.exit('ERROR: late_load 块锚点出现 %d 次' % s.count(old_late2))
+          s = s.replace(old_late2, """
+              /* KSU_54_STOCK_STATUS_V2
+               * 无条件覆盖成 stock 值，不看 ksu_late_loaded。
+               *
+               * boot.img 集成 KSU 时 ksu_late_loaded == false，原来整段 if 被跳过，
+               * 走 memcpy 拍下真实页 —— 而 initialize_fake_status() 跑在
+               * apply_kernelsu_rules() 之前，那一刻 policy 尚未加载，真实页就是 0/0。
+               *
+               * 真机 stock boot 加载完 policy 是 sequence 2 / policyload 1 / enforcing 1。
+               * 检测器看到一个 enforcing=1 却 policyload=0 的页，等于
+               * 「策略生效了但从未加载过」。
+               */
           #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 10, 0)
-                  new_status->sequence = 4;
-                  new_status->policyload = 1;
+              new_status->sequence = 4;
           #else
-                  new_status->sequence = 2;
-                  new_status->policyload = 1;
+              new_status->sequence = 2;
           #endif
+              new_status->policyload = 1;
+              new_status->enforcing = 1;
           """.rstrip(chr(10)), 1)
 
           old_adv = ('static inline u32 ksu_seqno_advance(void)' + chr(10) +
                      '{' + chr(10) +
-                     '    struct selinux_kernel_status *st;' + chr(10) +
-                     chr(10) +
+                     '    struct selinux_kernel_status *st;' + chr(10) + chr(10) +
                      '    ksu_seqno_mirror++;' + chr(10) +
                      '    if (fake_status) {' + chr(10) +
                      '        st = page_address(fake_status);' + chr(10) +
@@ -1563,16 +1566,16 @@ jobs:
               sys.exit('ERROR: ksu_seqno_advance 锚点出现 %d 次' % s.count(old_adv))
           s = s.replace(old_adv, """
           /* KSU_54_STOCK_SEQNO
-           * avd.seqno 必须等于 latest_granting，它是「固定值」：
-           * 同一次 policy 下，重复查询的结果不应该有任何变化。
+           * avd.seqno 必须等于 latest_granting，它是固定值：
+           * 同一次 policy 下重复查询的结果不应有任何变化。
            *
-           * 原来这里每查一次就 +1，正好撞上文档那句
+           * 原来每查一次就 +1，正好撞上文档那句
            * 「seqno 不前进、回填不一致或重复查询结果变化即异常」里的
            * 「重复查询结果变化」。真实内核不是这么走的 ——
-           * security_compute_av() 里就一句 avd->seqno = state->ss->latest_granting。
+           * security_compute_av() 里只有一句 avd->seqno = state->ss->latest_granting。
            *
-           * 也不再回写 status 页的 sequence：那是重载计数，和 latest_granting
-           * 是两个独立变量，同步反而制造不一致。
+           * 也不再回写 status 页的 sequence：那是重载计数（每次 +2），
+           * 和 latest_granting 是两个独立变量，同步反而制造不一致。
            */
           static inline u32 ksu_seqno_advance(void)
           {
@@ -1580,11 +1583,112 @@ jobs:
           }
           """.rstrip(chr(10)), 1)
 
-          # mirror 初值 1（latest_granting），不再取 status.sequence
           old_m = '    ksu_seqno_mirror = new_status->sequence;'
           if s.count(old_m) != 1:
               sys.exit('ERROR: ksu_seqno_mirror 赋值锚点出现 %d 次' % s.count(old_m))
           s = s.replace(old_m, '    ksu_seqno_mirror = 1;   /* = latest_granting，不是 status.sequence */', 1)
+
+          # ---- 11) access 权限拦截换成 kretprobe（195 的 LSM 替换导致 TEE 损坏）----
+          old_perm = s[s.index('typedef typeof(((union security_list_options *)0)->inode_permission)'):]
+          old_perm = old_perm[:old_perm.index('KSU_LSM_HOOK_INIT(inode_permission, "selinux_inode_permission", my_selinux_inode_permission, 0);') + len('KSU_LSM_HOOK_INIT(inode_permission, "selinux_inode_permission", my_selinux_inode_permission, 0);')]
+          if old_perm.count('my_selinux_inode_permission') != 2:
+              sys.exit('ERROR: inode_permission LSM 块锚点异常')
+          s = s.replace(old_perm, """
+          /* KSU_54_TEE_SAFE
+           * 这条判据不能再用 LSM 替换来挂。
+           *
+           * 195 版把 selinux_inode_permission 的入口第一条指令打成 B 跳到自己，
+           * 再靠 trampoline 跳回原函数。inode_permission 是全系统最热的函数之一，
+           * 每次文件访问都过；trampoline 一旦在 arm64 上把 PACIASP / 栈帧算错，
+           * 就是这条链上的无限递归。最先垮的往往不是普通 app，而是调用最深、
+           * 实时性最强的 trusty-ipc —— 表现就是刷完 195 之后 TEE 损坏。
+           *
+           * 改用 kretprobe：内核代码一个字节都不改，只在返回时改 RC。
+           * entry 里做快速过滤，不是 selinuxfs/access 的 W_OK 直接 return 1，
+           * 不进入 ret_handler，热路径上的额外开销就只剩一次比较。
+           */
+          #ifdef CONFIG_KRETPROBES
+          struct ksu_perm_data {
+              struct inode *inode;
+          };
+
+          static struct kretprobe ksu_perm_krp;
+
+          static int ksu_perm_entry(struct kretprobe_instance *ri, struct pt_regs *regs)
+          {
+              struct inode *inode = (struct inode *)PT_REGS_PARM1(regs);
+              int mask = (int)PT_REGS_PARM2(regs);
+              struct ksu_perm_data *d = (struct ksu_perm_data *)ri->data;
+
+              if (!(mask & MAY_WRITE))
+                  return 1;
+              if (!inode || !inode->i_sb || inode->i_sb->s_magic != 0xf97cff8cUL)
+                  return 1;
+              if (inode->i_ino != 6)
+                  return 1;
+              d->inode = inode;
+              return 0;
+          }
+
+          static int ksu_perm_ret(struct kretprobe_instance *ri, struct pt_regs *regs)
+          {
+              struct ksu_perm_data *d = (struct ksu_perm_data *)ri->data;
+
+              if ((long)PT_REGS_RC(regs) != 0)
+                  return 0;
+              if (!d->inode || !d->inode->i_sb || d->inode->i_sb->s_magic != 0xf97cff8cUL)
+                  return 0;
+              if (d->inode->i_ino != 6)
+                  return 0;
+              if (!ksu_should_spoof())
+                  return 0;
+              PT_REGS_RC(regs) = -EACCES;
+              return 0;
+          }
+
+          static int ksu_perm_install(void)
+          {
+              int ret;
+
+              if (ksu_perm_krp.kp.symbol_name)
+                  return 0;
+              memset(&ksu_perm_krp, 0, sizeof(ksu_perm_krp));
+              ksu_perm_krp.kp.symbol_name = "selinux_inode_permission";
+              ksu_perm_krp.entry_handler = ksu_perm_entry;
+              ksu_perm_krp.handler = ksu_perm_ret;
+              ksu_perm_krp.data_size = sizeof(struct ksu_perm_data);
+              ksu_perm_krp.maxactive = 256;
+              ret = register_kretprobe(&ksu_perm_krp);
+              if (ret) {
+                  pr_err("selinux_hide: register access permission kretprobe failed: %d\n", ret);
+                  return ret;
+              }
+              pr_info("selinux_hide: access permission gate ARMED via kretprobe (selinuxfs/access W_OK -> EACCES)\n");
+              return 0;
+          }
+
+          static void ksu_perm_uninstall(void)
+          {
+              if (ksu_perm_krp.kp.symbol_name) {
+                  unregister_kretprobe(&ksu_perm_krp);
+                  ksu_perm_krp.kp.symbol_name = NULL;
+              }
+          }
+          #endif
+          """.rstrip(chr(10)), 1)
+
+          old_reg2 = ('    ksu_lsm_hook(&selinux_inode_permission_hook);' + chr(10) +
+                      '    pr_info("selinux_hide: access permission gate ARMED (selinuxfs/access W_OK -> EACCES)' + chr(92) + 'n");')
+          if s.count(old_reg2) != 1:
+              sys.exit('ERROR: permission 注册锚点出现 %d 次' % s.count(old_reg2))
+          s = s.replace(old_reg2, '#ifdef CONFIG_KRETPROBES' + chr(10) +
+                        '    ksu_perm_install();' + chr(10) + '#endif', 1)
+
+          old_un2 = '    ksu_lsm_unhook(&selinux_inode_permission_hook);'
+          if s.count(old_un2) != 1:
+              sys.exit('ERROR: permission 注销锚点出现 %d 次' % s.count(old_un2))
+          s = s.replace(old_un2, '#ifdef CONFIG_KRETPROBES' + chr(10) +
+                        '    ksu_perm_uninstall();' + chr(10) + '#endif', 1)
 
           io.open(p, 'w', encoding='utf-8').write(s)
           print('zygote gate 打好：attr_scrub 换域判 + 加 ksu 域 + 解析 su sid')
