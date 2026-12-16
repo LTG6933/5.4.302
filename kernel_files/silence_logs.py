@@ -60,9 +60,12 @@ KEYWORDS = ('ksu', 'kernelsu', 'susfs')
 FILTER_BY_KEYWORD = False
 
 # 一级打印宏，按长度倒序，避免 pr_info_ratelimited 被 pr_info 抢先匹配
-# 这些标记所在的语句不降级：policy/attr 清洗的诊断必须能在 dmesg 看到，
-# 否则 hook 装没装上、符号找没找到全都是静默的。
-KEEP_MARKERS = ('policy_scrub:', 'attr_scrub:')
+# 这些标记所在的语句不降级：selinux_hide 自己的诊断必须能在 dmesg 看到，
+# 否则 write_op 拼没拼上、access_write 有没有 patch 成功、status kretprobe
+# 有没有注册上，全都静默 —— 真机排查时只能靠猜。
+# selinux_hide: 原来不在名单里，结果 dmesg 只剩 policy_scrub / attr_scrub，
+# 连 "write_op built 5/5" 都看不到。
+KEEP_MARKERS = ('policy_scrub:', 'attr_scrub:', 'selinux_hide:')
 
 FROM_MACROS = ('pr_info_ratelimited', 'pr_err_ratelimited',
                'pr_warn_ratelimited', 'pr_notice_ratelimited',
