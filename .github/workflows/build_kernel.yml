@@ -1292,6 +1292,171 @@ jobs:
           grep -qF 'KSU_54_HARDEN_EXECMOD' drivers/kernelsu/feature/selinux_hide.c || { echo "ERROR: execmem 没改名" >&2; exit 1; }
           grep -qF 'memcmp(p + i, "execmem", 8)' drivers/kernelsu/feature/selinux_hide.c || { echo "ERROR: 替换循环缺失" >&2; exit 1; }
 
+      - name: Harden zygote-domain readers (attr_scrub + context gate)
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd kernel
+          python3 - <<'PY'
+          import io, sys
+          p = 'drivers/kernelsu/feature/selinux_hide.c'
+          s = io.open(p, encoding='utf-8').read()
+
+          if 'KSU_54_ZYGOTE_GATE' in s:
+              print('zygote gate 已打过，跳过')
+              sys.exit(0)
+
+          # ---- 1) attr_scrub：uid 门槛换成按域判 ----
+          old_uid = "\tif (current_uid().val < 10000)\n\t\treturn;\n"
+          if s.count(old_uid) != 1:
+              sys.exit('ERROR: attr_scrub 的 uid 门槛出现 %d 次' % s.count(old_uid))
+          new_uid = (
+              "\t/* KSU_54_ZYGOTE_GATE\n"
+              "\t * 真机 ps -Z -A：zygisk next 的 zn-nsdaemon 跑在 u:r:ksu:s0、UID 0，\n"
+              "\t * app_zygote 里的检测器也是 UID 0。原来按 uid 放行，\n"
+              "\t * 检测器就直接读到了真实的 u:r:ksu:s0。\n"
+              "\t * 改成按域判：只豁免 su 自己。 纯内存比较，kretprobe 上下文也安全。 */\n"
+              "\tif (!ksu_should_spoof())\n"
+              "\t\treturn;\n"
+          )
+          s = s.replace(old_uid, new_uid, 1)
+
+          # ---- 2) 词表加 u:r:ksu:s0（和 u:r:su:s0 等长，都是 10 字节）----
+          old_dst = '#define KSU_ATTR_REAL "u:r:" KERNEL_SU_DOMAIN ":s0"'
+          if s.count(old_dst) != 1:
+              sys.exit('ERROR: KSU_ATTR_REAL 定义出现 %d 次' % s.count(old_dst))
+          new_dst = (
+              '#define KSU_ATTR_REAL "u:r:" KERNEL_SU_DOMAIN ":s0"\n'
+              '/* KSU_54_ZYGOTE_GATE: zygisk next 的 zn-nsdaemon 在这个域。\n'
+              ' * 和 KSU_ATTR_REAL 等长（10 字节），替换成 KSU_ATTR_FAKE 不会掉后面 MLS 后缀。 */\n'
+              '#define KSU_ATTR_KS "u:r:ksu:s0"'
+          )
+          s = s.replace(old_dst, new_dst, 1)
+
+          # ---- 3) 循环里同时命中两个 ----
+          old_loop = (
+              "\t\tif (!memcmp(p + i, KSU_ATTR_REAL, sizeof(KSU_ATTR_REAL) - 1)) {\n"
+              "\t\t\tmemcpy(p + i, KSU_ATTR_FAKE, sizeof(KSU_ATTR_FAKE) - 1);\n"
+              "\t\t\ti += sizeof(KSU_ATTR_FAKE) - 2;\n"
+              "\t\t}\n"
+          )
+          if s.count(old_loop) != 1:
+              sys.exit('ERROR: attr_scrub 循环出现 %d 次' % s.count(old_loop))
+          new_loop = (
+              "\t\tif (!memcmp(p + i, KSU_ATTR_REAL, sizeof(KSU_ATTR_REAL) - 1) ||\n"
+              "\t\t    !memcmp(p + i, KSU_ATTR_KS, sizeof(KSU_ATTR_KS) - 1)) {\n"
+              "\t\t\tmemcpy(p + i, KSU_ATTR_FAKE, sizeof(KSU_ATTR_FAKE) - 1);\n"
+              "\t\t\ti += sizeof(KSU_ATTR_FAKE) - 2;\n"
+              "\t\t}\n"
+          )
+          s = s.replace(old_loop, new_loop, 1)
+
+          # ---- 4) 进程上下文里把 su 域 sid 解析好 ----
+          old_inst = (
+              "static void ksu_attr_scrub_install(void)\n"
+              "{\n"
+              "#ifdef CONFIG_KRETPROBES\n"
+              "\tint ret;\n"
+              "\n"
+              "\tif (ksu_gp_installed)\n"
+              "\t\treturn;\n"
+          )
+          if s.count(old_inst) != 1:
+              sys.exit('ERROR: ksu_attr_scrub_install 锚点出现 %d 次' % s.count(old_inst))
+          new_inst = (
+              "static void ksu_attr_scrub_install(void)\n"
+              "{\n"
+              "#ifdef CONFIG_KRETPROBES\n"
+              "\tint ret;\n"
+              "\n"
+              "\tif (ksu_gp_installed)\n"
+              "\t\treturn;\n"
+              "\n"
+              "\t/* KSU_54_ZYGOTE_GATE\n"
+              "\t * su 域的 sid 在这里解析：这里是进程上下文，可以睡眠；\n"
+              "\t * ksu_attr_scrub 跑在 kretprobe 上下文，只能纯内存比较。 */\n"
+              "\tif (!ksu_su_sid)\n"
+              "\t\tsecurity_secctx_to_secid(\"u:r:su:s0\", 9, &ksu_su_sid);\n"
+          )
+          s = s.replace(old_inst, new_inst, 1)
+
+          # ---- 5) my_write_context 的 uid 门槛同样换成域判 ----
+          old_ctx = ("    // apply to all app uids\n"
+                     "    if (likely(current_uid().val < 10000)) {\n"
+                     "        return orig_context_write(file, buf, size);\n"
+                     "    }\n")
+          if s.count(old_ctx) != 1:
+              sys.exit('ERROR: my_write_context 的 uid 门槛出现 %d 次' % s.count(old_ctx))
+          new_ctx = ("    /* KSU_54_ZYGOTE_GATE\n"
+                     "     * app_zygote 里的检测器 UID 也是 0，\n"
+                     "     * 原来按 uid 放行会让它拿到原函数的真值。 */\n"
+                     "    if (!ksu_should_spoof()) {\n"
+                     "        return orig_context_write(file, buf, size);\n"
+                     "    }\n")
+          s = s.replace(old_ctx, new_ctx, 1)
+
+          # ---- 6) attr_scrub 豁免"自己读自己" ----
+          old_data = ("struct ksu_gp_data {\n"
+                      "\tchar **value;\n"
+                      "};\n")
+          if s.count(old_data) != 1:
+              sys.exit('ERROR: ksu_gp_data 出现 %d 次' % s.count(old_data))
+          new_data = ("struct ksu_gp_data {\n"
+                      "\tchar **value;\n"
+                      "\t/* KSU_54_ZYGOTE_GATE\n"
+                      "\t * security_getprocattr 的第一个参数是目标 task。\n"
+                      "\t * 自己读自己不清洗，否则 zygisk next 的\n"
+                      "\t * zn-nsdaemon 读自己会得到假值。 */\n"
+                      "\tstruct task_struct *task;\n"
+                      "};\n")
+          s = s.replace(old_data, new_data, 1)
+
+          old_entry = ("\td->value = (char **)PT_REGS_CCALL_PARM4(regs);\n"
+                       "\treturn 0;\n")
+          if s.count(old_entry) != 1:
+              sys.exit('ERROR: ksu_gp_entry 锚点出现 %d 次' % s.count(old_entry))
+          new_entry = ("\td->value = (char **)PT_REGS_CCALL_PARM4(regs);\n"
+                       "\td->task = (struct task_struct *)PT_REGS_PARM1(regs);\n"
+                       "\treturn 0;\n")
+          s = s.replace(old_entry, new_entry, 1)
+
+          old_ret = "\tif (ret > 0 && d->value && *d->value)\n\t\tksu_attr_scrub(*d->value, (ssize_t)ret);\n"
+          if s.count(old_ret) != 1:
+              sys.exit('ERROR: ksu_gp_ret 锚点出现 %d 次' % s.count(old_ret))
+          new_ret = ("\tif (ret > 0 && d->value && *d->value && d->task != current)\n"
+                     "\t\tksu_attr_scrub(*d->value, (ssize_t)ret);\n")
+          s = s.replace(old_ret, new_ret, 1)
+
+          # ---- 7) my_setprocattr：非 su 域 setcon 到 rootish 域一律 EINVAL ----
+          old_sp = ("typedef int (*setprocattr_fn)(const char *name, void *value, size_t size);\n"
+                    "static int __nocfi my_setprocattr(const char *name, void *value, size_t size)\n"
+                    "{\n"
+                    "    if (likely(current_uid().val < 10000)) {\n")
+          if s.count(old_sp) != 1:
+              sys.exit('ERROR: my_setprocattr 锚点出现 %d 次' % s.count(old_sp))
+          new_sp = ("typedef int (*setprocattr_fn)(const char *name, void *value, size_t size);\n"
+                    "static int __nocfi my_setprocattr(const char *name, void *value, size_t size)\n"
+                    "{\n"
+                    "    /* KSU_54_ZYGOTE_GATE\n"
+                    "     * 检测器在 u:r:zygote:s0 、UID 0，\n"
+                    "     * setcon 到 ksu/su 域是文档里的负控，\n"
+                    "     * 应该被拒。su 自己不走这里（域豁免）。 */\n"
+                    "    if (value && size && !strcmp(name, \"current\") &&\n"
+                    "        ksu_should_spoof() &&\n"
+                    "        ksu_ctx_is_rootish_n((const char *)value, size))\n"
+                    "        return -EINVAL;\n"
+                    "\n"
+                    "    if (likely(current_uid().val < 10000)) {\n")
+          s = s.replace(old_sp, new_sp, 1)
+
+          io.open(p, 'w', encoding='utf-8').write(s)
+          print('zygote gate 打好：attr_scrub 换域判 + 加 ksu 域 + 解析 su sid')
+          PY
+          grep -qF 'KSU_54_ZYGOTE_GATE' drivers/kernelsu/feature/selinux_hide.c || { echo "ERROR: zygote gate 没打上" >&2; exit 1; }
+          grep -qF '#define KSU_ATTR_KS "u:r:ksu:s0"' drivers/kernelsu/feature/selinux_hide.c || { echo "ERROR: ksu 域没进词表" >&2; exit 1; }
+          grep -qF 'security_secctx_to_secid("u:r:su:s0", 9, &ksu_su_sid)' drivers/kernelsu/feature/selinux_hide.c || { echo "ERROR: su sid 没解析" >&2; exit 1; }
+          grep -qF 'if (!ksu_should_spoof())' drivers/kernelsu/feature/selinux_hide.c || { echo "ERROR: uid 门槛没换成域判" >&2; exit 1; }
+
       - name: SUSFS Kconfig and defconfig
         run: |
           set -e
