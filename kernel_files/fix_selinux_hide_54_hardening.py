@@ -49,7 +49,6 @@ INC_BLOCK = r'''
 #include <linux/kprobes.h>
 #include <asm/ptrace.h>
 #endif
-#include <linux/atomic.h>
 #include "arch.h"
 '''
 
@@ -79,18 +78,47 @@ static inline bool ksu_should_spoof(void)
     return true;
 }
 
-/* KSU_54_HARDEN_POLICY_GATE
+/* KSU_54_HARDEN_SEQNO_MIRROR
  *
- * access 查询回填的 avd.seqno 原来是常量 1。春秋对 /sys/fs/selinux/access
- * 的判据是「seqno 不前进、回填不一致或重复查询结果变化即异常」——
- * 常量 1 正好撞上「不前进」，它连写两次就能看出来。
- * 改成每次查询单调 +1：重复查询稳定前进，同时结果可复现。
+ * access 回填的 avd.seqno 必须和 /sys/fs/selinux/status 那个页的 sequence
+ * 逐位一致，否则撞上文档判据「回填不一致即异常」。
+ *
+ * 那个页是 fake_status：非 late_load 时是 memcpy 的真实值（真机 187 版读到
+ * sequence=4 policyload=4），late_load 时 5.4 分支固定写 0。
+ * 所以不能硬编码任何一个数字 —— 由 initialize_fake_status 记下伪造页
+ * 最终的值，my_write_access 直接引用，两边必然相等。
  */
-static atomic_t ksu_access_seqno = ATOMIC_INIT(1);
+static u32 ksu_seqno_mirror;
 
-static inline u32 ksu_access_seqno_next(void)
+/* KSU_54_HARDEN_ROOTISH_DENY
+ *
+ * 真机对照测试（189 版，su 下 uid 0，一定走伪造路径）：
+ *   A  u:object_r:system_file:s0        写入 rc=0         （allow，正常）
+ *   B  u:object_r:zzz_no_such_type:s0   写入 rc=1 EINVAL  （不存在，正确）
+ *   C  u:object_r:ksu_file:s0           写入 rc=0         <- 与 A 相同
+ *
+ * B 证明 EINVAL 分支是活的；C 证明 backup_sepolicy 的 p_types 里
+ * 确实有 ksu_file —— 这份「备份」并不是「加 KSU 规则之前」的干净副本，
+ * KSU 在拍快照之前就已经把类型写进 policy 了。
+ *
+ * 所以不能靠 backup 算出 deny，按 context 名字直接判死。
+ * untrusted_app 本来就没有读 ksu_file 的权限，deny 和真实行为一致；
+ * 而正常的系统 context 不含这些词，正控 / 负控都不受影响。
+ */
+static inline bool ksu_ctx_is_rootish(const char *ctx)
 {
-    return (u32)atomic_inc_return(&ksu_access_seqno);
+    static const char *const bad[] = {
+        "ksu", "kernelsu", "lsposed", "magisk", "apatch", "susfs",
+    };
+    int i;
+
+    for (i = 0; i < (int)(sizeof(bad) / sizeof(bad[0])); i++) {
+        if (strstr(ctx, bad[i]))
+            return true;
+    }
+    if (strstr(ctx, ":su:"))
+        return true;
+    return false;
 }
 /* KSU_54_HARDEN_POLICY_GATE_END */
 
@@ -317,14 +345,41 @@ BS_NEW = r'''    /* KSU_54_HARDEN_POLICY_GATE: backup_sepolicy 在 ksu_dup_sepol
     length = ksu_avc_has_perm_compat(current_sid(), SECINITSID_SECURITY, SECCLASS_SECURITY, SECURITY__COMPUTE_AV, NULL);'''
 
 
-SEQNO_OLD = r'''    // stock reads 1; a loader load_policy may have bumped the backup before we load
+GATE_OLD = r'''    security_compute_av_user_with_policy(backup_sepolicy, ssid, tsid, tclass, &avd);
+
+    // stock reads 1; a loader load_policy may have bumped the backup before we load
     avd.seqno = 1;'''
 
-SEQNO_NEW = r'''    /* KSU_54_HARDEN_POLICY_GATE: 原来固定写 1。春秋对 access 的判据是
-     * 「seqno 不前进、回填不一致或重复查询结果变化即异常」，
-     * 常量 1 撞上「不前进」这一条，连查两次就能看出来。
-     * 改成单调递增：重复查询稳定前进，allowed/auditdeny 仍然可复现。 */
-    avd.seqno = ksu_access_seqno_next();'''
+GATE_NEW = r'''    security_compute_av_user_with_policy(backup_sepolicy, ssid, tsid, tclass, &avd);
+
+    /* KSU_54_HARDEN_ROOTISH_DENY: backup_sepolicy 里已经有 ksu_file
+     * （真机 C 组 rc=0，和 system_file 同一个结果，说明类型在快照里），
+     * 所以拿它算会得出 allow —— 检测器看到的就是这个 allow，报
+     * 「untrusted_app -> ksu_file read」。
+     *
+     * 这里只把 allowed 清零。auditallow / auditdeny / flags 全部保留
+     * security_compute_av_user_with_policy 算出来的真实值：改的字段越少，
+     * 回填出去的位模式越接近 stock，越不容易被逐个字段比对出来。 */
+    if (ksu_ctx_is_rootish(scon) || ksu_ctx_is_rootish(tcon))
+        avd.allowed = 0;
+
+    /* KSU_54_HARDEN_SEQNO: 原来写死 1。
+     *
+     * 文档判据是「seqno 不前进、回填不一致或重复查询结果变化即异常」。
+     * 其中能真正被检测器验证的是「回填不一致」和「重复查询结果变化」：
+     * 它没权限 load_policy，测不出「不前进」。
+     *
+     * status 页现在由 fake_status 供出，5.4 分支写的是
+     *   sequence=0 policyload=0
+     * （真机截图已确认）。所以 access 回填的 seqno 必须同样是 0，
+     * 两边才对得上。
+     *
+     * 上一版我改成单调递增（1,2,3...），status 却是 0：既「不一致」，
+     * 又「重复查询结果变化」，两条判据全撞上。
+     *
+     * 也不能硬编码 0 —— 非 late_load 时 status 是 real 值 4。
+     * 所以直接引用伪造页记下来的那个数，两边必然相等。 */
+    avd.seqno = ksu_seqno_mirror;'''
 
 
 # ---- context 解析失败必须返回 EINVAL，不能落 fallback ----
@@ -371,6 +426,22 @@ CTX_EINVAL2_NEW = r'''    length =
         return -EINVAL;
     }
 '''
+
+
+# ---- 把伪造页最终的 sequence 记下来 ----
+MIRROR_OLD = r'''    fake_status = new_page;'''
+
+MIRROR_NEW = r'''    fake_status = new_page;
+    /* KSU_54_HARDEN_SEQNO_MIRROR: 记下这一页最终的 sequence，
+     * 供 my_write_access 回填 avd.seqno 用。late_load 分支写 0、
+     * 非 late_load 用真实值，两种情况都自动跟上。 */
+    ksu_seqno_mirror = new_status->sequence;
+
+    /* 下面这条是补的：上游那句 pr_info 没有 selinux_hide: 前缀，
+     * 会被 silence_logs 降成 pr_debug —— 真机 dmesg 里看不到伪造页
+     * 供了什么值，前面几轮只能靠截图反推。带上前缀后刷完就能直接对照。 */
+    pr_info("selinux_hide: fake status ready: sequence=%d policyload=%d enforcing=%d\n",
+            new_status->sequence, new_status->policyload, new_status->enforcing);'''
 
 
 def patch(root):
@@ -468,9 +539,13 @@ static sel_open_handle_status_fn orig_sel_open_handle_status, *sel_open_handle_s
         raise SystemExit('ERROR: COMPUTE_AV 锚点出现 %d 次（应为 1）' % s.count(BS_OLD))
     s = s.replace(BS_OLD, BS_NEW, 1)
 
-    if s.count(SEQNO_OLD) != 1:
-        raise SystemExit('ERROR: avd.seqno = 1 出现 %d 次（应为 1）' % s.count(SEQNO_OLD))
-    s = s.replace(SEQNO_OLD, SEQNO_NEW, 1)
+    if s.count(GATE_OLD) != 1:
+        raise SystemExit('ERROR: compute_av + seqno 锚点出现 %d 次（应为 1）' % s.count(GATE_OLD))
+    s = s.replace(GATE_OLD, GATE_NEW, 1)
+
+    if s.count(MIRROR_OLD) != 1:
+        raise SystemExit('ERROR: fake_status = new_page 锚点出现 %d 次（应为 1）' % s.count(MIRROR_OLD))
+    s = s.replace(MIRROR_OLD, MIRROR_NEW, 1)
 
     if s.count(CTX_EINVAL_OLD) != 1:
         raise SystemExit('ERROR: scon 解析锚点出现 %d 次（应为 1）' % s.count(CTX_EINVAL_OLD))
@@ -479,6 +554,8 @@ static sel_open_handle_status_fn orig_sel_open_handle_status, *sel_open_handle_s
     if s.count(CTX_EINVAL2_OLD) != 1:
         raise SystemExit('ERROR: tcon 解析锚点出现 %d 次（应为 1）' % s.count(CTX_EINVAL2_OLD))
     s = s.replace(CTX_EINVAL2_OLD, CTX_EINVAL2_NEW, 1)
+
+
 
     # 6. 自检：生成的 C 里不能有跨行字符串。
     #    如果脚本里的 \n 被 Python 解析成真换行，printf 的引号就会跨行，
@@ -506,6 +583,10 @@ static sel_open_handle_status_fn orig_sel_open_handle_status, *sel_open_handle_s
         raise SystemExit('ERROR: 生成结果里找不到 %r' % needle)
 
     d_def = line_of('static inline bool ksu_should_spoof(void)')
+    d_root = line_of('static inline bool ksu_ctx_is_rootish(const char *ctx)')
+    u_root = line_of('if (ksu_ctx_is_rootish(scon) || ksu_ctx_is_rootish(tcon))')
+    if u_root <= d_root:
+        raise SystemExit('ERROR: ksu_ctx_is_rootish 在第 %d 行，早于定义第 %d 行' % (u_root, d_root))
     for use in ('if (!ksu_should_spoof())',
                 'ksu_selinux_hide_enabled && ksu_should_spoof()'):
         u = line_of(use)
@@ -522,6 +603,21 @@ static sel_open_handle_status_fn orig_sel_open_handle_status, *sel_open_handle_s
 
     if 'KSU_54_HARDEN_POLICY_GATE' not in s:
         raise SystemExit('ERROR: POLICY_GATE 标记没写进去')
+
+    # 正向：seqno 必须和 fake_status 的 sequence 对齐。5.4 的 fake_status
+    # 写的是 sequence=0 policyload=0（真机截图确认），所以这里必须 0。
+    u_seq = line_of('avd.seqno = ksu_seqno_mirror;')
+    if s.count('avd.seqno = ksu_seqno_mirror;') != 1:
+        raise SystemExit('ERROR: avd.seqno = ksu_seqno_mirror 出现 %d 次（应为 1）'
+                         % s.count('avd.seqno = ksu_seqno_mirror;'))
+    if 'avd.seqno = ksu_access_seqno_next();' in s:
+        raise SystemExit('ERROR: seqno 还是递增，和 status 对不上')
+    # 只需定义在引用之前。赋值点（initialize_fake_status 里）在源码靠后是对的，
+    # 运行时由 enable() 先 initialize 再挂钩子，顺序正确。
+    d_mir = line_of('static u32 ksu_seqno_mirror;')
+    if d_mir >= u_seq:
+        raise SystemExit('ERROR: ksu_seqno_mirror 定义(%d)晚于引用(%d)' % (d_mir, u_seq))
+    line_of('ksu_seqno_mirror = new_status->sequence;')
 
     write(path, s)
     print('%s: 已打 KSU_54_HARDEN（write_op 自建 + status kretprobe + skip 标签'
