@@ -46,14 +46,21 @@ OFF_HEADER_VERSION = 0x28
 
 # 往 cmdline 里注入的参数。
 #
-# force_feature=selinux_hide:0 —— 开机时把 KSU 的 selinux_hide 特性强制关掉。
-# 它 hook 了 selinux_setprocattr，MT 管理器启动终端子进程时写
-# /proc/self/attr/current 切域，被这个 hook 伪造成别的值，子进程实际域和
-# 它以为的不一致，exec bash 就失败。真机表现：MT 终端报
+# force_feature=selinux_hide:1 —— 开机时把 KSU 的 selinux_hide 特性强制打开。
+#
+# 为什么从 :0 改成 :1：
+#   以前写 :0 是因为 selinux_hide 的 setprocattr hook 会把
+#   /proc/self/attr/current 的读取结果伪造成别的域，MT 管理器启动终端
+#   子进程时子进程实际域和它以为的不一致，exec bash 失败，真机表现是
 #   CANNOT LINK EXECUTABLE "bash": library "libandroid-support.so" not found
-# 而管理器里那个「隐藏 SELinux 修改」开关关掉就恢复正常 —— 关开关就是
-# 这个参数的运行时版本，但重启后管理器可能又把它打开，所以写进 cmdline 锁死。
-INJECT_CMDLINE = 'force_feature=selinux_hide:0'
+#
+#   现在 fix_selinux_hide_context_passthrough.py 已经把 context 那条路
+#   整条放行（只伪造返回值，不改真实域），那个副作用没有了。所以要开 :1：
+#   selinux_hide 本身必须起来，policy 出口清洗和 attr 清洗都挂在它的
+#   enable()/unhook() 上，:0 会让这些全部不装。
+#
+# 要回到 :0，把下面这行改回 selinux_hide:0 即可。
+INJECT_CMDLINE = 'force_feature=selinux_hide:1'
 
 
 def cmdline_region(header):
