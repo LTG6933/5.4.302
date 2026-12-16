@@ -698,8 +698,8 @@ jobs:
             # 普通 app 对 security:security 不一定有 compute_av 权限，一失败
             # /sys/fs/selinux/access 的查询就全错，libselinux 拿不到判定结果，
             # su 整条链断掉，管理器报 Unable to create a shell。
-            # 而且 my_write_access 把 avd.seqno 硬写成 1，app 比对时还会认为
-            # 策略被改过，进一步加剧。
+            # 当时 avd.seqno 还是常量 1，app 比对时也会认为策略被改过；
+            # 那个常量现在已改成单调递增（见 54_hardening 的 policy gate）。
             # 修法：失败时退回原始实现，隐藏照做，但不阻断用户态。
             python3 "$KF/fix_selinux_hide_fallback.py" . || exit 1
             # abort_change 那四条（sid==0 / bounded_transition / DYNTRANSITION / PTRACE）
@@ -1117,6 +1117,60 @@ jobs:
             # "embedding a #include directive within macro arguments"
             grep -q "不闭合的字符串" "$KF/fix_selinux_hide_54_hardening.py" \
               || { echo "ERROR: hardening 脚本缺引号自检，断行的 C 会溜到编译"; exit 1; }
+            # 春秋的判据落在 /sys/fs/selinux/access 与 /sys/fs/selinux/status 的
+            # 读数一致性上，不读 policy 文件。它的主进程是 root，
+            # 而两处钩子原来都写 current_uid().val < 10000 就放行，
+            # 正好把主进程放过去，于是它拿到真实 allow 结果，
+            # 报 access seqno 和 untrusted_app -> ksu_file read。
+            grep -qF "ksu_should_spoof" drivers/kernelsu/feature/selinux_hide.c \
+              || { echo "ERROR: 缺 ksu_should_spoof，root 的检测器仍会拿到真值"; exit 1; }
+            grep -qF "if (!ksu_should_spoof())" drivers/kernelsu/feature/selinux_hide.c \
+              || { echo "ERROR: my_write_access 没换条件，access 判据照报"; exit 1; }
+            grep -qF "ksu_selinux_hide_enabled && ksu_should_spoof()" drivers/kernelsu/feature/selinux_hide.c \
+              || { echo "ERROR: fake status 没换条件，sequence/policyload 照报"; exit 1; }
+            # 旧的 uid 条件在这两处必须消失（attr/context/setprocattr 三处保留）
+            grep -qF "return orig_access_write(file, buf, size);" drivers/kernelsu/feature/selinux_hide.c \
+              || { echo "ERROR: my_write_access 的 passthrough 分支不见了"; exit 1; }
+            # 只匹配完整语句，注释里提到旧写法不算残留
+            grep -q "ksu_selinux_hide_enabled && current_uid().val >= 10000" drivers/kernelsu/feature/selinux_hide.c \
+              && { echo "ERROR: fake status 还留着 uid>=10000 条件"; exit 1; }
+            # access 查询回填的 seqno 必须前进，常量 1 会被判「不前进」
+            grep -qF "avd.seqno = ksu_access_seqno_next();" drivers/kernelsu/feature/selinux_hide.c \
+              || { echo "ERROR: avd.seqno 还是常量，春秋会判 seqno 不前进"; exit 1; }
+            if grep -q "avd.seqno = 1;" drivers/kernelsu/feature/selinux_hide.c; then
+              echo "ERROR: 还有 avd.seqno = 1 残留" >&2
+              exit 1
+            fi
+            # backup_sepolicy 为 NULL 时不能解引用，也不能返回让检测器起疑的 errno
+            grep -qF "#include <linux/atomic.h>" drivers/kernelsu/feature/selinux_hide.c \
+              || { echo "ERROR: 缺 linux/atomic.h，atomic_t 编不过"; exit 1; }
+            # 声明顺序：ksu_should_spoof 必须定义在所有用处之前
+            P1=$(grep -n "static inline bool ksu_should_spoof(void)" drivers/kernelsu/feature/selinux_hide.c | cut -d: -f1)
+            P2=$(grep -n "if (!ksu_should_spoof())" drivers/kernelsu/feature/selinux_hide.c | cut -d: -f1)
+            P3=$(grep -n "ksu_selinux_hide_enabled && ksu_should_spoof()" drivers/kernelsu/feature/selinux_hide.c | cut -d: -f1)
+            P4=$(grep -n "static inline u32 ksu_access_seqno_next(void)" drivers/kernelsu/feature/selinux_hide.c | cut -d: -f1)
+            P5=$(grep -n "avd.seqno = ksu_access_seqno_next();" drivers/kernelsu/feature/selinux_hide.c | cut -d: -f1)
+            if [ -z "$P1" ] || [ -z "$P2" ] || [ -z "$P3" ] || [ -z "$P4" ] || [ -z "$P5" ]; then
+              echo "ERROR: policy gate 的声明或调用缺失 (P1..P5=$P1,$P2,$P3,$P4,$P5)" >&2
+              exit 1
+            fi
+            if [ "$P1" -ge "$P2" ] || [ "$P1" -ge "$P3" ] || [ "$P4" -ge "$P5" ]; then
+              echo "ERROR: policy gate 声明顺序错 (定义=$P1/$P4 使用=$P2,$P3,$P5)，编译会报 implicit declaration" >&2
+              exit 1
+            fi
+            # context 解析失败必须直接返回 EINVAL，不许走 out 的 FALLBACK。
+            # FALLBACK 会把「不存在」交回原函数，原函数用 live policy 一看
+            # u:r:ksu:s0 是存在的，返回 allow —— 检测器据此报
+            # 「检测到 SELinux 上下文关键词」和「untrusted_app -> ksu_file read」。
+            test "$(grep -c 'KSU_54_HARDEN_CTX_EINVAL' drivers/kernelsu/feature/selinux_hide.c)" = "2" \
+              || { echo "ERROR: context 解析失败的 EINVAL 分支缺失或重复"; exit 1; }
+            grep -A14 "security_context_to_sid_with_policy(backup_sepolicy, scon, sconlen" drivers/kernelsu/feature/selinux_hide.c \
+              | grep -q "return -EINVAL" \
+              || { echo "ERROR: scontext 解析失败会落 fallback，ksu_file 会重新暴露"; exit 1; }
+            grep -A14 "security_context_to_sid_with_policy(backup_sepolicy, tcon, tconlen" drivers/kernelsu/feature/selinux_hide.c \
+              | grep -q "return -EINVAL" \
+              || { echo "ERROR: tcontext 解析失败会落 fallback"; exit 1; }
+            echo "  policy gate 已覆盖 root 检测器（access 条件 + status 条件 + seqno 递增 + 无效上下文返回 EINVAL）"
             echo "  开关自愈已就位（write_op 自建 + status kretprobe，脚本内建引号自检）"
           fi
 
