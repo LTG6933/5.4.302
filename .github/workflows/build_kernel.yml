@@ -965,7 +965,7 @@ jobs:
           grep -m1 "VERSION_BASE" drivers/kernelsu/Makefile || true
       # 单独一个 step：GitHub 对每个 step 的表达式上下文有 21000 字符上限。
       # 这些断言放回 step 3/3 会把那个 run 块顶到 22000+，工作流会直接被判无效。
-      - name: Verify SELinux read-out scrubbing
+      - name: Verify SELinux read-out scrubbing (1/2 scrub + attr + gate)
         run: |
           set -e
           cd kernel
@@ -1162,6 +1162,15 @@ jobs:
               echo "ERROR: seqno 还在递增，和 status 的 sequence 对不上" >&2
               exit 1
             fi
+          echo "  verify 1/2 通过：policy scrub / attr current / policy gate / seqno 恒定"
+          fi
+
+      - name: Verify SELinux read-out scrubbing (2/2 seqno + harden order)
+        run: |
+          set -e
+          cd kernel
+          KF="$GITHUB_WORKSPACE/kernel_files"
+          if [ "true" = "true" ]; then
             # 声明顺序：ksu_should_spoof 必须定义在所有用处之前
             P1=$(grep -n "static inline bool ksu_should_spoof(void)" drivers/kernelsu/feature/selinux_hide.c | cut -d: -f1)
             P2=$(grep -n "if (!ksu_should_spoof())" drivers/kernelsu/feature/selinux_hide.c | cut -d: -f1)
@@ -1302,7 +1311,6 @@ jobs:
           grep -qF 'memcmp(p + i, "execmem", 8)' drivers/kernelsu/feature/selinux_hide.c || { echo "ERROR: 替换循环缺失" >&2; exit 1; }
 
       - name: Harden zygote-domain readers (1/2 attr_scrub + context gate)
-        run: |
         run: |
           set -euo pipefail
           cd kernel
