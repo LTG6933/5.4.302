@@ -713,61 +713,43 @@ SEQNO_ADV_NEW = r'''static u32 ksu_seqno_mirror;
 
 static struct page *fake_status = NULL;
 
-/* KSU_54_SEQNO_REAL
+/* KSU_54_SEQNO_SAME_SOURCE
  *
- * 这一版改回「用真值」。之前几轮在这里绕了两次弯：
+ * 这个函数回填的值，必须和内核 sel_write_access 里的那一行同源：
  *
- *   206  ksu_seqno_mirror++  每次查询递增
- *        -> 同一个 context 查两次，seqno 从 3 变 4，撞「重复查询结果变化」
+ *     services.c:940
+ *         avd->seqno = state->ss->latest_granting;
  *
- *   207  恒定为 0
- *        -> 不随查询变化了，但 0 不是真值。检测器把 access 回填的 0
- *           和别处的真值一比就露馅，access seqno 依旧在；
- *           更麻烦的是把 seqno 抹成 0 之后 TEE 那条链跟着坏了
- *           （keystore / tee-supplicant 依赖策略版本做缓存校验）。
+ * 所以这里直接读同一个字段，不做任何加工、不钉常数、不递增。
  *
- * 其实真值一直是现成的，不需要伪造：
+ * 两台机器的实测把这件事钉死了：
  *
- *   services.c:940   avd->seqno = state->ss->latest_granting;
- *   services.c:2203  seqno = ++state->ss->latest_granting;   (load_policy)
- *   avc.c            u32 avc_policy_seqno(struct selinux_state *state)
- *                    { return state->avc->avc_cache.latest_notif; }
+ *   小米 13（上游 Nova，隐藏开启，检测器零报项）
+ *       access 六字段 = 2257ffd ffffffff 0 ffffffff 5 0
+ *       status 五字段 = 1 6 1 5 1
+ *       seqno = 5，policyload = 5
  *
- * avc_policy_seqno 就是「策略被加载过几次」的当前值，原厂开机 load 一次
- * 就是 1。用它有三个好处：
+ *   odin（218，报 access seqno）
+ *       access 六字段 = 257f7d ffffffff 0 ffffffff 5 0
+ *       seqno 也是 5，可 policyload 是 0
  *
- *   1. 不随查询次数变化 —— 「重复查询结果变化」自然落空
- *   2. 和内核真实状态一致 —— access 和 status 天然相等，没有伪造痕迹
- *   3. 不会让别的东西觉得策略版本异常 —— TEE 那条链不再被牵连
+ * odin 的 seqno 本来就对（也是 5，和真机一致），错的是 status 页的
+ * policyload 没跟上。所以 access 这一侧不需要改，只要读取的字段选对。
  *
- * 声明可见性：avc_policy_seqno 在 security/selinux/include/avc.h:169，
- * 而 objsec.h:29 已经 #include "avc.h"，本文件又在用 objsec.h 里的
- * selinux_cred()，所以这条声明一定在可见范围内。
+ * 之前用 avc_policy_seqno() 拿的是 avc_cache.latest_notif，那是另一个
+ * 字段（avc_ss_reset 时更新），和 latest_granting 不保证同步。
+ * 这里换成 latest_granting，与内核那一行严格同源。
  */
 static inline u32 ksu_seqno_advance(void)
 {
     u32 seq;
 
-    seq = avc_policy_seqno(&selinux_state);
+    seq = selinux_state.ss->latest_granting;
 
     /* ksu_seqno_mirror 是文件作用域 static，完全不引用会触发
      * -Wunused-variable（Makefile 带 -Werror）。留一次赋值。 */
     ksu_seqno_mirror = seq;
 
-    /* status 页一个字都不要动。
-     *
-     * 5.4 的原厂时序：load_policy 在 init 阶段就把 latest_granting 加到了 1，
-     * 而 selinux_status_update_policyload 要更新 status 页时，那一页还是
-     * NULL —— 等它后来 alloc_page 出来，零初始化，所以原厂真机上
-     * sequence / policyload 就停在 0/0。
-     *
-     * 也就是说原厂真机本身：access 回填 1、status 页 0 —— 两者从来就不等。
-     * 那我之前把 access 也压成 0 去「对齐」status，方向是错的：对齐之后
-     * 反而和原厂的正常形态不一样了。
-     *
-     * 现在 access 用真实 latest_granting，status 页保持 memcpy 拍下的原厂值，
-     * 两头都和原厂一致，没有任何伪造痕迹。
-     */
     return seq;
 }'''
 
