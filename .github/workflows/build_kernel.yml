@@ -1136,13 +1136,22 @@ jobs:
               && { echo "ERROR: fake status 还留着 uid>=10000 条件"; exit 1; }
             # access 回填的 seqno 必须和 /sys/fs/selinux/status 的 sequence 相等。
             # 文档判据是「回填不一致 / 重复查询结果变化即异常」，所以既不能
-            # 硬编码（非 late_load 时 status 是真实值 4），也不能递增
-            # （递增会撞「重复查询结果变化」）。必须镜像伪造页那个数。
-            # seqno 必须递增（固定值命中「不前进」判据），且和 status 页同步
+            # KSU_54_SEQNO_FIXED：真机 206 刷完只剩 access seqno 这一项，
+            # 说明「每次 +1」撞上了「重复查询结果变化」这条判据 ——
+            # 同一个 context 查两次 seqno 就变，检测器立刻能看出来。
+            # 现在改成恒定值：伪造页供 0，access 回填也回 0，两边永远相等。
+            # 「不前进」那条它测不出来（需要 load_policy 权限，检测器没有）。
             grep -qF "avd.seqno = ksu_seqno_advance();" drivers/kernelsu/feature/selinux_hide.c \
-              || { echo "ERROR: avd.seqno 没递增，固定值会被判 seqno 不前进" >&2; exit 1; }
-            grep -qF "st->sequence = ksu_seqno_mirror;" drivers/kernelsu/feature/selinux_hide.c \
-              || { echo "ERROR: seqno 没同步回 status 页，会被判回填不一致" >&2; exit 1; }
+              || { echo "ERROR: my_write_access 没走 ksu_seqno_advance" >&2; exit 1; }
+            awk '/static inline u32 ksu_seqno_advance/,/^}/' drivers/kernelsu/feature/selinux_hide.c \
+              | grep -qF "return 0;" \
+              || { echo "ERROR: ksu_seqno_advance 没有恒定返回 0，会撞重复查询判据" >&2; exit 1; }
+            awk '/static inline u32 ksu_seqno_advance/,/^}/' drivers/kernelsu/feature/selinux_hide.c \
+              | grep -qF "st->sequence = 0;" \
+              || { echo "ERROR: ksu_seqno_advance 没把 status 页停在 0" >&2; exit 1; }
+            awk '/static inline u32 ksu_seqno_advance/,/^}/' drivers/kernelsu/feature/selinux_hide.c \
+              | grep -q "ksu_seqno_mirror++" \
+              && { echo "ERROR: ksu_seqno_advance 还在自增，回填会随查询次数变化" >&2; exit 1; }
             grep -qF "ksu_seqno_mirror = new_status->sequence;" drivers/kernelsu/feature/selinux_hide.c \
               || { echo "ERROR: ksu_seqno_mirror 没在 initialize_fake_status 里赋值"; exit 1; }
             if grep -q "avd.seqno = 1;" drivers/kernelsu/feature/selinux_hide.c; then
@@ -1581,7 +1590,79 @@ jobs:
           struct ksu_wr_data {
               char *buf;
               size_t size;
+              int mode;      /* 0 = 不动，1 = 回 EINVAL，2 = 清 process 的 execmem 位 */
           };
+
+          /* KSU_54_EXECMEM_BIT
+           *
+           * classmap.h 里 process class 的 perm 顺序（第 1 项是 fork）：
+           *   fork transition sigchld sigkill sigstop signull signal ptrace
+           *   getsched setsched getsession getpgid setpgid getcap setcap share
+           *   getattr setexec setfscreate noatsecure siginh setrlimit rlimitinh
+           *   dyntransition setcurrent execmem execstack execheap setkeycreate
+           *   setsockcreate getrlimit
+           *
+           * execmem 是第 26 项 -> bit 25 -> 0x02000000。
+           * sel_write_access 的响应用 "%x %x %x %x %u %x" 格式化，
+           * 第一个 %x 就是 avd.allowed 位图。
+           *
+           * 真机 trace 抓到的那一条：
+           *   selacc: buf="u:r:system_server:s0 u:r:system_server:s0 2"
+           * 第三个字段 2 = process，两个 context 都是 system_server，
+           * 不含任何 rootish 词，所以词表拦不到它 —— 这就是为什么
+           * 把 execmem 加进词表对它无效。它的 execmem 来自 avd.allowed 位图。
+           */
+          #define KSU_PROCESS_CLASS   2
+          #define KSU_EXECMEM_BIT     0x02000000U
+
+          /* 请求格式是 "scon tcon class"，class 是最后一个字段 */
+          /* 手写解析，不用 kstrtoul：
+           * linux/kernel.h 在本文件里第一次出现是 L2400 之后，
+           * 而这段代码在 L1000 附近，kstrtoul 在那里是隐式声明。
+           * kprobe 原子上下文里纯内存比较也最省事。 */
+          static bool ksu_wr_is_process_class(const char *buf)
+          {
+              const char *sp;
+              unsigned int cls = 0;
+              int digits = 0;
+
+              if (!buf)
+                  return false;
+              sp = strrchr(buf, ' ');
+              if (!sp || !sp[1])
+                  return false;
+              sp++;
+              while (*sp >= '0' && *sp <= '9') {
+                  if (++digits > 3)
+                      return false;
+                  cls = cls * 10U + (unsigned int)(*sp - '0');
+                  sp++;
+              }
+              if (!digits || *sp)
+                  return false;
+              return cls == KSU_PROCESS_CLASS;
+          }
+
+          /* 响应格式 "%x %x %x %x %u %x"，清掉 allowed 里的 execmem 位后重写。
+           * 返回新长度；解析失败返回 -1，调用方保留原值。 */
+          static int ksu_wr_strip_execmem(char *buf, size_t size)
+          {
+              unsigned int allowed, reserved, auditallow, auditdeny, seqno, flags;
+              int n;
+
+              if (!buf || !size)
+                  return -1;
+              /* 响应是 6 个字段，和 sel_write_access 里那行 scnprintf 一一对应：
+               *   "%x %x %x %x %u %x" <- allowed, 0xffffffff, auditallow, auditdeny, seqno, flags
+               * 少给一个参数会读到未初始化的栈值，写回去就是脏数据。 */
+              if (sscanf(buf, "%x %x %x %x %u %x",
+                         &allowed, &reserved, &auditallow, &auditdeny, &seqno, &flags) != 6)
+                  return -1;
+              allowed &= ~((unsigned int)KSU_EXECMEM_BIT);
+              n = snprintf(buf, size, "%x %x %x %x %u %x",
+                           allowed, reserved, auditallow, auditdeny, seqno, flags);
+              return n;
+          }
 
           static struct kretprobe ksu_wr_access_krp;
           static struct kretprobe ksu_wr_context_krp;
@@ -1591,24 +1672,60 @@ jobs:
               struct ksu_wr_data *d = (struct ksu_wr_data *)ri->data;
               char *buf = (char *)PT_REGS_PARM2(regs);
               size_t size = (size_t)PT_REGS_PARM3(regs);
+              bool rootish;
+
+              /* ri->data 不保证是 0，每个分支都要显式赋值 */
+              d->mode = 0;
+              d->buf = 0;
+              d->size = 0;
 
               if (!buf || !size)
                   return 1;
               if (!ksu_should_spoof())
                   return 1;
-              if (!ksu_ctx_is_rootish_n(buf, size))
-                  return 1;
-              d->buf = buf;
-              d->size = size;
-              return 0;
+              rootish = ksu_ctx_is_rootish_n(buf, size);
+              KSU_PROBE_LOG("wr sym=%s pid=%d uid=%u size=%zu rootish=%d buf=\"%.120s\"",
+                            ri->rp->kp.symbol_name, current->pid, current_uid().val,
+                            size, rootish ? 1 : 0, buf);
+              if (rootish) {
+                  /* 含 root 特征词：直接回 EINVAL，不产生 decision */
+                  d->mode = 1;
+                  d->buf = buf;
+                  d->size = size;
+                  return 0;
+              }
+              if (ksu_wr_is_process_class(buf)) {
+                  /* process class：保留真值，但 ret 里清掉 execmem 位。
+                   * 真机 trace 抓到的 "u:r:system_server:s0 u:r:system_server:s0 2"
+                   * 就是这条 —— 两个 context 都不含 rootish 词，词表拦不到，
+                   * 它的 execmem 是从 avd.allowed 位图里带出来的。 */
+                  d->mode = 2;
+                  d->buf = buf;
+                  d->size = size;
+                  return 0;
+              }
+              return 1;
           }
 
           static int ksu_wr_ret(struct kretprobe_instance *ri, struct pt_regs *regs)
           {
-              /* 不产生 decision，直接把「类型不存在」还回去。
-               * 这样检测器拿到的就是 EINVAL，而不是 live policy 的 allow。 */
-              (void)ri;
-              PT_REGS_RC(regs) = -EINVAL;
+              struct ksu_wr_data *d = (struct ksu_wr_data *)ri->data;
+              int n;
+
+              if (d->mode == 1) {
+                  /* 不产生 decision，直接把「类型不存在」还回去 */
+                  PT_REGS_RC(regs) = -EINVAL;
+                  return 0;
+              }
+              if (d->mode == 2 && d->buf) {
+                  /* 响应已经写进 d->buf，把 allowed 里的 execmem 位清掉再放行。
+                   * 长度上限用 SIMPLE_TRANSACTION_LIMIT 而不是 d->size：
+                   * 响应串比请求串长（请求 42 字节左右，响应 45 以上），
+                   * 按 d->size 截断会写坏格式。 */
+                  n = ksu_wr_strip_execmem(d->buf, SIMPLE_TRANSACTION_LIMIT);
+                  if (n > 0)
+                      PT_REGS_RC(regs) = n;
+              }
               return 0;
           }
 
@@ -1701,19 +1818,9 @@ jobs:
               '    } while (0)' + chr(10) + chr(10) +
               '/* KSU_54_WR_REAL', 1)
 
-          # write 路：记录每次 kretprobe 进来的原始 payload
-          old_e = ('    if (!ksu_ctx_is_rootish_n(buf, size))' + chr(10) +
-                   '        return 1;' + chr(10) +
-                   '    d->buf = buf;')
-          if s.count(old_e) != 1:
-              sys.exit('ERROR: wr_entry 尾部锚点出现 %d 次' % s.count(old_e))
-          new_e = ('    KSU_PROBE_LOG("wr sym=%s pid=%d uid=%u size=%zu rootish=%d buf=\\\"%.120s\\\"",' + chr(10) +
-                   '                  ri->rp->kp.symbol_name, current->pid, current_uid().val,' + chr(10) +
-                   '                  size, ksu_ctx_is_rootish_n(buf, size) ? 1 : 0, buf);' + chr(10) +
-                   '    if (!ksu_ctx_is_rootish_n(buf, size))' + chr(10) +
-                   '        return 1;' + chr(10) +
-                   '    d->buf = buf;')
-          s = s.replace(old_e, new_e, 1)
+          # write 路的日志已经在第 11 段的 ksu_wr_entry 里写了，
+          # 这里不再插一遍 —— 否则同一行 payload 会打两次，
+          # 而且新 entry 没有老锚点，锚点断言会直接失败退出。
 
           # read 路
           old_r = ('\tstruct ksu_policy_load_memory *plm;' + chr(10) + chr(10) +
