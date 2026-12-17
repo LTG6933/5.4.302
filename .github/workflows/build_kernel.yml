@@ -1483,15 +1483,72 @@ jobs:
                * 真机 stock boot 加载完 policy 是 sequence 2 / policyload 1 / enforcing 1。
                * 检测器看到一个 enforcing=1 却 policyload=0 的页，等于
                * 「策略生效了但从未加载过」。
-               */
-          #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 10, 0)
-              new_status->sequence = 4;
-          #else
-              new_status->sequence = 2;
-          #endif
-              new_status->policyload = 1;
+          /* KSU_54_STOCK_STATUS_V3
+           * 真机实测 /sys/fs/selinux/status（su 在 u:r:su:s0 读到的）：
+           *   version 1 / sequence 6 / enforcing 1 / policyload 5 / deny_unknown 1
+           *
+           * sequence 和 policyload 都不是 1 —— KSU 加 Zygisk Next 一共重载了
+           * 五次 policy。stock 开机不可能加载五次。
+           *
+           * 原厂开机后这个页应该是什么，status.c:105：
+           *   if (state->ss->status_page) {
+           *           status->sequence++;  status->policyload = seqno;  status->sequence++;
+           *   }
+           * 页是第一个进程 open /sys/fs/selinux/status 时由 selinux_status_open()
+           * 才 alloc_page 出来的，比 init 加载 policy 晚。加载那一刻页还是 NULL，
+           * 上面那个 if 直接跳过；等页后来分配出来，alloc_page 零初始化 ——
+           * 所以原厂真机上这两个字段就是 0 / 0。
+           *
+           * 195 我写 2/1 是照 6.10 的值推的，推错了：6.10 的 struct 里
+           * enforcing/policyload/deny_unknown 是 u8，5.4 是 u32，开机时序也不同。
+           * 以实测为准。
+           *
+           * version / enforcing / deny_unknown 保留 memcpy 拍下的真值（1/1/1），
+           * 和原厂一致，不去动。
+           */
+              new_status->sequence = 0;
+              new_status->policyload = 0;
               new_status->enforcing = 1;
           """.rstrip(chr(10)), 1)
+
+          # ---- 10c) 主动把 status_page 分配出来 ----
+          old_initf = ('static void initialize_fake_status()' + chr(10) +
+                       '{' + chr(10) +
+                       '    mutex_lock(&KSU_SELINUX_STATUS_LOCK(selinux_state));')
+          if s.count(old_initf) != 1:
+              sys.exit('ERROR: initialize_fake_status 开头锚点出现 %d 次' % s.count(old_initf))
+          new_initf = ('static void initialize_fake_status()' + chr(10) +
+                       '{' + chr(10) +
+                       '    /* KSU_54_STATUS_PAGE_EAGER' + chr(10) +
+                       '     * 主动把 status_page 建出来，不等别人先 open。' + chr(10) +
+                       '     *' + chr(10) +
+                       '     * 真机 198 的 dmesg：' + chr(10) +
+                       '     *   [2.35s] fake status hooked via kretprobe' + chr(10) +
+                       '     *   [3.48s] fake status need late initialization' + chr(10) +
+                       '     *   [10.54s] fake status is not initialized after post-fs-data!' + chr(10) +
+                       '     *' + chr(10) +
+                       '     * second_stage 在 3.48s 调过 initialize_fake_status()，' + chr(10) +
+                       '     * 那一刻还没有任何进程 open /sys/fs/selinux/status，' + chr(10) +
+                       '     * 页还没被懒分配，于是 !KSU_SELINUX_STATUS_PAGE(...) 成立 ——' + chr(10) +
+                       '     * 它走的是 pr_warn("initialize_fake_status: status_page not exist")，' + chr(10) +
+                       '     * 这行没有 selinux_hide: 前缀，前面几轮 grep 一直没对上。' + chr(10) +
+                       '     *' + chr(10) +
+                       '     * selinux_kernel_status_page() 内部就是 alloc_page 并把' + chr(10) +
+                       '     * version/sequence/enforcing 初始化成原厂值，页已存在时直接返回，' + chr(10) +
+                       '     * 所以这一步天然幂等。' + chr(10) +
+                       '     *' + chr(10) +
+                       '     * 必须放在下面 mutex_lock 之前：那个函数自己会拿同一把 status_lock。' + chr(10) +
+                       '     */' + chr(10) +
+                       '    selinux_kernel_status_page(&selinux_state);' + chr(10) + chr(10) +
+                       '    mutex_lock(&KSU_SELINUX_STATUS_LOCK(selinux_state));')
+          s = s.replace(old_initf, new_initf, 1)
+
+
+          # ---- 10b) 把 initialize_fake_status() 补进 enable ----
+          old_init = ('    pr_info("selinux_hide: init selinux hide' + chr(92) + 'n");')
+          if s.count(old_init) != 1:
+              sys.exit('ERROR: enable 里那行 pr_info 锚点出现 %d 次' % s.count(old_init))
+          s = s.replace(old_init, old_init + chr(10) + '    initialize_fake_status();', 1)
 
 
           io.open(p, 'w', encoding='utf-8').write(s)
