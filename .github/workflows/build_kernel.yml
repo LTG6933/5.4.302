@@ -1542,10 +1542,16 @@ jobs:
 
 
           # ---- 11) 把 access/context 的拦截挂到真正的函数入口 ----
-          old_arm = ('    pr_info("selinux_hide: access rootish filter ARMED "')
-          if s.count(old_arm) != 1:
-              sys.exit('ERROR: ARMED 锚点出现 %d 次' % s.count(old_arm))
-          new_arm = r"""
+          # 定义必须放在 enable() 外层。205 那次栽在这里：整段插在
+          # pr_info("...ARMED ") 前面，而那个 pr_info 在 enable() 函数体里，
+          # 于是所有 kretprobe 函数定义都被塞进函数内部，clang 报
+          # "function definition is not allowed here"，连带 ksu_probe_log_left
+          # 也变成了函数局部变量，read/fault 那两处引用全成了 undeclared。
+          old_pre = ('static void ksu_selinux_hide_unhook();' + chr(10) +
+                     'static int ksu_selinux_hide_enable()')
+          if s.count(old_pre) != 1:
+              sys.exit('ERROR: enable 前置锚点出现 %d 次' % s.count(old_pre))
+          new_pre = r"""
           /* KSU_54_WR_REAL
            * 前面几版一直没拦住 access / context 查询，原因不在词表，在挂点。
            *
@@ -1646,8 +1652,8 @@ jobs:
               }
           }
           #endif
-          """.rstrip(chr(10)) + chr(10) + old_arm
-          s = s.replace(old_arm, new_arm, 1)
+          """.rstrip(chr(10)) + chr(10) + old_pre
+          s = s.replace(old_pre, new_pre, 1)
 
           # 安装：紧跟 ARMED 那行之后
           old_armline = ('            "(ksu/kernelsu/lsposed/magisk/apatch/susfs/:su:) before COMPUTE_AV' + chr(92) + 'n");')
