@@ -1673,6 +1673,36 @@ jobs:
               return cls == KSU_PROCESS_CLASS;
           }
 
+          /* KSU_54_SRV_SELF_ONLY
+           *
+           * 清位只能针对检测器那一条固定查询：
+           *   u:r:system_server:s0 u:r:system_server:s0 2
+           * 它拿 system_server 去查 system_server 自己的 process 权限。
+           *
+           * 不能对所有 class==2 查询都清 —— 之前那一版就是无条件清，
+           * 结果 keystore(uid 1017) / tee-supplicant 这类进程查自己
+           * process 权限时拿到的 execmem 位也被抹了，于是 TEE 调用失败，
+           * 检测器报 TEE 损坏。
+           *
+           * 这条匹配同时校验「两个 context 都是 system_server」和
+           * 「class 是 2」，字符串完全一致，容错只留给尾随空白。
+           */
+          #define KSU_SRV_SELF  "u:r:system_server:s0 u:r:system_server:s0 2"
+          
+          static bool ksu_wr_is_server_self_process(const char *buf)
+          {
+              const char *p = buf;
+              const char *want = KSU_SRV_SELF;
+              
+              if (!buf)
+                  return false;
+              while (*want) {
+                  if (*p++ != *want++)
+                      return false;
+              }
+              return *p == '\0' || *p == '\n' || *p == ' ';
+          }
+
           /* 响应格式 "%x %x %x %x %u %x"，清掉 allowed 里的 execmem 位后重写。
            * 返回新长度；解析失败返回 -1，调用方保留原值。 */
           /* strip 只有在对 process class 查询时才为真。
@@ -1758,16 +1788,24 @@ jobs:
                   /* KSU_54_AV_REWRITE
                    *
                    * access 路上所有非 root 查询都要改响应：
-                   *   seqno 归 0（和伪造 status 页的 sequence 对齐）—— 所有 class 都做
-                   *   execmem 位清掉 —— 只有 process class 做
+                   *   seqno 归 0            —— 所有 class 都做（只影响读数，不动权限）
+                   *   execmem 位清掉        —— 只对检测器那一条做
                    *
-                   * 后者不能无条件做：bit25 在 process class 里是 execmem，
-                   * 但在 class 105 里是另一个权限位，清了会误伤正常功能。
+                   * 位图这一步必须精确到查询，不能按 class 一刀切：
+                   * bit25 在 process class 里是 execmem，在 class 105 里是那个 class
+                   * 自己的第 26 个权限位；更要紧的是 keystore(uid 1017) 和
+                   * tee-supplicant 这类进程也会查自己的 process 权限，位被抹掉
+                   * TEE 那条链就断，检测器直接报 TEE 损坏。
+                   *
+                   * 检测器只查一条固定的：
+                   *   u:r:system_server:s0 u:r:system_server:s0 2
+                   * 所以只认它。
                    */
-                  d->strip_bit = ksu_wr_is_process_class(buf);
-                  if (d->strip_bit)
-                      KSU_PROBE_LOG("wr-av pid=%d uid=%u class2 buf=\"%.120s\"",
-                                    current->pid, current_uid().val, buf);
+                  d->strip_bit = ksu_wr_is_server_self_process(buf);
+                  if (ksu_wr_is_process_class(buf))
+                      KSU_PROBE_LOG("wr-av pid=%d uid=%u strip=%d buf=\"%.120s\"",
+                                    current->pid, current_uid().val,
+                                    d->strip_bit ? 1 : 0, buf);
                   d->mode = 2;
                   d->buf = buf;
                   d->size = size;
@@ -1935,8 +1973,13 @@ jobs:
             || { echo "ERROR: 清位那行丢了" >&2; exit 1; }
           grep -qF 'if (strip)' drivers/kernelsu/feature/selinux_hide.c \
             || { echo "ERROR: 清位没加 strip 条件，class 105 会被误清" >&2; exit 1; }
-          grep -qF 'd->strip_bit = ksu_wr_is_process_class(buf);' drivers/kernelsu/feature/selinux_hide.c \
-            || { echo "ERROR: entry 没设 strip_bit" >&2; exit 1; }
+          grep -qF 'd->strip_bit = ksu_wr_is_server_self_process(buf);' drivers/kernelsu/feature/selinux_hide.c \
+            || { echo "ERROR: strip_bit 没锁到 server-self 那一条，别的进程会被误清" >&2; exit 1; }
+          grep -qF 'u:r:system_server:s0 u:r:system_server:s0 2' drivers/kernelsu/feature/selinux_hide.c \
+            || { echo "ERROR: KSU_SRV_SELF 缺失" >&2; exit 1; }
+          awk '/^static bool ksu_wr_is_server_self_process/,/^}/' drivers/kernelsu/feature/selinux_hide.c \
+            | grep -q "return \*p ==" \
+            || { echo "ERROR: 精确匹配没做尾随空白校验" >&2; exit 1; }
 
       - name: SUSFS Kconfig and defconfig
         run: |
