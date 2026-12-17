@@ -143,6 +143,19 @@ static inline bool ksu_ctx_is_rootish_n(const char *s, size_t n)
          * 只有 ksu_should_spoof() 为真的进程（root 的检测器）会走到这里，
          * 普通 app 的 JIT 查询不受影响。 */
         "execmem",
+        /* KSU_54_DROIDSPACE_WORD：真机 kprobe 抓到的原文
+         *
+         *   selacc: buf="u:r:magisk:s0 u:r:droidspacesd:s0 2"
+         *   selacc: buf="u:r:su:s0 u:r:droidspacesd:s0 2"
+         *   selacc: buf="u:r:system_server:s0 u:r:droidspacesd:s0 50"
+         *
+         * droidspacesd 是设备上真实存在的域（DroidSpace），检测器拿
+         * system_server 当源去探它 —— 这条 tcon 里既没有 ksu 也没有
+         * lsposed，原来的词表穿过去了。 */
+        "droidspacesd",
+        /* adbroot：检测器还查了 adbd -> adbroot。这个域在正常设备上
+         * 不存在，本来就会返回 EINVAL，加进来是防止某些版本把它建出来。 */
+        "adbroot",
     };
     int i;
 
