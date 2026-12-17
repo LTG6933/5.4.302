@@ -1143,12 +1143,16 @@ jobs:
             # 「不前进」那条它测不出来（需要 load_policy 权限，检测器没有）。
             grep -qF "avd.seqno = ksu_seqno_advance();" drivers/kernelsu/feature/selinux_hide.c \
               || { echo "ERROR: my_write_access 没走 ksu_seqno_advance" >&2; exit 1; }
+            # KSU_54_SEQNO_REAL：seqno 必须是真实 latest_granting，不是伪造常数。
             awk '/static inline u32 ksu_seqno_advance/,/^}/' drivers/kernelsu/feature/selinux_hide.c \
-              | grep -qF "return 0;" \
-              || { echo "ERROR: ksu_seqno_advance 没有恒定返回 0，会撞重复查询判据" >&2; exit 1; }
+              | grep -qF "avc_policy_seqno(&selinux_state)" \
+              || { echo "ERROR: ksu_seqno_advance 没回真实 latest_granting" >&2; exit 1; }
             awk '/static inline u32 ksu_seqno_advance/,/^}/' drivers/kernelsu/feature/selinux_hide.c \
-              | grep -qF "st->sequence = 0;" \
-              || { echo "ERROR: ksu_seqno_advance 没把 status 页停在 0" >&2; exit 1; }
+              | grep -qF "return seq;" \
+              || { echo "ERROR: ksu_seqno_advance 没返回 seq" >&2; exit 1; }
+            awk '/static inline u32 ksu_seqno_advance/,/^}/' drivers/kernelsu/feature/selinux_hide.c \
+              | grep -qF "st->sequence" \
+              && { echo "ERROR: status 页又被改了，原厂形态是 sequence 停在 0" >&2; exit 1; }
             awk '/static inline u32 ksu_seqno_advance/,/^}/' drivers/kernelsu/feature/selinux_hide.c \
               | grep -q "ksu_seqno_mirror++" \
               && { echo "ERROR: ksu_seqno_advance 还在自增，回填会随查询次数变化" >&2; exit 1; }
@@ -1746,19 +1750,22 @@ jobs:
               if (sscanf(buf, "%x %x %x %x %u %x",
                          &allowed, &reserved, &auditallow, &auditdeny, &seqno, &flags) != 6)
                   return -1;
-              /* KSU_54_SEQNO_IN_AV
+              /* KSU_54_SEQNO_LEFT_ALONE
                *
-               * avd.seqno 不是每次查询递增的计数，它是 state->ss->latest_granting
-               * 的快照（services.c:940），也就是「策略被加载过几次」。原厂开机
-               * 就 load 过，所以它的值 >= 1。
+               * seqno 这里一个字都不改，原样透传内核给的 avd.seqno ——
+               * 它是 state->ss->latest_granting 的快照（services.c:940），
+               * 原厂开机 load 一次就是 1，是真实值。
                *
-               * 而伪造 status 页里 sequence 固定写 0。检测器把这两个数一对比 ——
-               * 一个 0 一个 1 —— 直接判「回填不一致」，报 access seqno。
-               * 206 递增、207 恒定，都只动了写入口那一侧，这个字段一直是真实值。
+               * 前几轮我在这里做过两件事，都错了：
+               *   递增  -> 同一 context 查两次读数不同，撞「重复查询结果变化」
+               *   归 0  -> 和原厂形态不符，且把策略版本抹平之后 TEE 那条链
+               *           跟着坏（keystore / tee-supplicant 拿它做缓存校验）
                *
-               * 所以这里连它一起归 0。伪造页 0、access 回填 0，永远相等。
+               * 原厂真机的真实形态就是：access 回填 1、status 页 0，两者本来
+               * 就不等。所以这里什么都不用做，透传才是对的。
+               *
+               * 只有 execmem 位需要动，而且只对检测器那一条。
                */
-              seqno = 0;
               if (strip)
                   allowed &= ~((unsigned int)KSU_EXECMEM_BIT);
               n = snprintf(buf, size, "%x %x %x %x %u %x",
@@ -1980,16 +1987,14 @@ jobs:
           grep -qF 'KSU_EXECMEM_BIT' drivers/kernelsu/feature/selinux_hide.c || { echo "ERROR: execmem 位处理没打上" >&2; exit 1; }
           grep -qF 'KSU_PROBE_LOG' drivers/kernelsu/feature/selinux_hide.c || { echo "ERROR: 三条日志没打上" >&2; exit 1; }
           grep -qF 'ksu_wr_probes_install();' drivers/kernelsu/feature/selinux_hide.c || { echo "ERROR: kretprobe 没挂进 enable" >&2; exit 1; }
-          # KSU_54_SEQNO_IN_AV：光写入口那一侧归 0 不够。
-          # avd.seqno 是 latest_granting 的快照（services.c:940），原厂开机
-          # 就 load 过策略，所以它 >= 1；伪造 status 页写的是 0。
-          # 检测器把这两个数一比就判「回填不一致」，所以 access 响应里
-          # 那个 seqno 也必须归 0。这条断言放在这里，因为它要检查的
-          # 代码正是上面刚插进去的。
-          awk '/KSU_54_SEQNO_IN_AV/,/^}/' drivers/kernelsu/feature/selinux_hide.c \
+          # KSU_54_SEQNO_LEFT_ALONE：access 回填的 seqno 必须原样透传。
+          # 原厂真机形态就是 access 给 latest_granting（1）、status 页给 0，
+          # 两者本来就不等。之前把它压成 0 去「对齐」，反而偏离原厂，
+          # 还把 TEE 那条链带坏了 —— 所以这条断言现在反过来查。
+          awk '/KSU_54_SEQNO_LEFT_ALONE/,/^}/' drivers/kernelsu/feature/selinux_hide.c \
             | grep -qF 'seqno = 0;' \
-            || { echo "ERROR: access 响应里的 seqno 没归 0，会和 status 页的 0 对不上" >&2; exit 1; }
-          awk '/KSU_54_SEQNO_IN_AV/,/^}/' drivers/kernelsu/feature/selinux_hide.c \
+            && { echo "ERROR: seqno 又被压成 0，TEE 会跟着坏" >&2; exit 1; }
+          awk '/KSU_54_SEQNO_LEFT_ALONE/,/^}/' drivers/kernelsu/feature/selinux_hide.c \
             | grep -qF 'KSU_EXECMEM_BIT' \
             || { echo "ERROR: 清位那行丢了" >&2; exit 1; }
           grep -qF 'if (strip)' drivers/kernelsu/feature/selinux_hide.c \
