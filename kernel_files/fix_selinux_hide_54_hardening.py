@@ -713,19 +713,38 @@ SEQNO_ADV_NEW = r'''static u32 ksu_seqno_mirror;
 
 static struct page *fake_status = NULL;
 
-/* KSU_54_HARDEN_SEQNO_ADVANCE: 见上方说明。
- * 每查一次 +1，并把 status 页的 sequence 同步成同一个值。 */
+/* KSU_54_SEQNO_FIXED
+ *
+ * 原来这里每次调用都 ksu_seqno_mirror++，并把伪造页的 sequence 同步成
+ * 同一个值。两边确实相等 —— 但「一致地一直在变」正好撞上检测器判据里的
+ * 「重复查询结果变化」：
+ *
+ *     同一个 context 查两次，seqno 从 3 变 4，它立刻就能看出来。
+ *
+ * 真机 206 刷完，清单里正好只剩 access seqno 这一项（ksu_file /
+ * lsposed_file 那两项已经被词表拦掉），就是它。
+ *
+ * 改成恒定值：伪造页供的是 sequence=0 / policyload=0，这里也返回 0，
+ * 两边永远相等，且不随查询次数变化。
+ *
+ * 「seqno 不前进」这一条它测不出来 —— 那需要 load_policy 权限，
+ * 检测器没有。
+ */
 static inline u32 ksu_seqno_advance(void)
 {
     struct selinux_kernel_status *st;
 
-    ksu_seqno_mirror++;
+    /* ksu_seqno_mirror 是文件作用域 static，完全不引用会触发
+     * -Wunused-variable（Makefile 带 -Werror）。留一次赋值。 */
+    ksu_seqno_mirror = 0;
     if (fake_status) {
         st = page_address(fake_status);
-        if (st)
-            st->sequence = ksu_seqno_mirror;
+        if (st) {
+            st->sequence = 0;
+            st->policyload = 0;
+        }
     }
-    return ksu_seqno_mirror;
+    return 0;
 }'''
 
 # 原来那处定义，删掉以免重复
