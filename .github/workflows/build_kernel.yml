@@ -1473,16 +1473,6 @@ jobs:
           if s.count(old_late2) != 1:
               sys.exit('ERROR: late_load 块锚点出现 %d 次' % s.count(old_late2))
           s = s.replace(old_late2, r"""
-              /* KSU_54_STOCK_STATUS_V2
-               * 无条件覆盖成 stock 值，不看 ksu_late_loaded。
-               *
-               * boot.img 集成 KSU 时 ksu_late_loaded == false，原来整段 if 被跳过，
-               * 走 memcpy 拍下真实页 —— 而 initialize_fake_status() 跑在
-               * apply_kernelsu_rules() 之前，那一刻 policy 尚未加载，真实页就是 0/0。
-               *
-               * 真机 stock boot 加载完 policy 是 sequence 2 / policyload 1 / enforcing 1。
-               * 检测器看到一个 enforcing=1 却 policyload=0 的页，等于
-               * 「策略生效了但从未加载过」。
           /* KSU_54_STOCK_STATUS_V3
            * 真机实测 /sys/fs/selinux/status（su 在 u:r:su:s0 读到的）：
            *   version 1 / sequence 6 / enforcing 1 / policyload 5 / deny_unknown 1
