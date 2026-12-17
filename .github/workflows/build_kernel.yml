@@ -1619,7 +1619,8 @@ jobs:
           struct ksu_wr_data {
               char *buf;
               size_t size;
-              int mode;      /* 0 = 不动，1 = 回 EINVAL，2 = 清 process 的 execmem 位 */
+              int mode;        /* 0 = 不动，1 = 回 EINVAL，2 = 改响应 */
+              bool strip_bit;  /* 只有 process class 才清 bit25 */
           };
 
           /* KSU_54_EXECMEM_BIT
@@ -1674,7 +1675,14 @@ jobs:
 
           /* 响应格式 "%x %x %x %x %u %x"，清掉 allowed 里的 execmem 位后重写。
            * 返回新长度；解析失败返回 -1，调用方保留原值。 */
-          static int ksu_wr_strip_execmem(char *buf, size_t size)
+          /* strip 只有在对 process class 查询时才为真。
+           *
+           * bit25 在 process class 里是 execmem，但在别的 class 里是那个 class
+           * 自己的第 26 个权限位 —— 无条件清会误伤正常权限。
+           * 真机日志里 system_app->keystore 是 class 105，跟 execmem 无关，
+           * 那条只该改 seqno，位图必须原样保留。
+           */
+          static int ksu_wr_fix_av(char *buf, size_t size, bool strip)
           {
               unsigned int allowed, reserved, auditallow, auditdeny, seqno, flags;
               int n;
@@ -1687,7 +1695,21 @@ jobs:
               if (sscanf(buf, "%x %x %x %x %u %x",
                          &allowed, &reserved, &auditallow, &auditdeny, &seqno, &flags) != 6)
                   return -1;
-              allowed &= ~((unsigned int)KSU_EXECMEM_BIT);
+              /* KSU_54_SEQNO_IN_AV
+               *
+               * avd.seqno 不是每次查询递增的计数，它是 state->ss->latest_granting
+               * 的快照（services.c:940），也就是「策略被加载过几次」。原厂开机
+               * 就 load 过，所以它的值 >= 1。
+               *
+               * 而伪造 status 页里 sequence 固定写 0。检测器把这两个数一对比 ——
+               * 一个 0 一个 1 —— 直接判「回填不一致」，报 access seqno。
+               * 206 递增、207 恒定，都只动了写入口那一侧，这个字段一直是真实值。
+               *
+               * 所以这里连它一起归 0。伪造页 0、access 回填 0，永远相等。
+               */
+              seqno = 0;
+              if (strip)
+                  allowed &= ~((unsigned int)KSU_EXECMEM_BIT);
               n = snprintf(buf, size, "%x %x %x %x %u %x",
                            allowed, reserved, auditallow, auditdeny, seqno, flags);
               return n;
@@ -1701,33 +1723,51 @@ jobs:
               struct ksu_wr_data *d = (struct ksu_wr_data *)ri->data;
               char *buf = (char *)PT_REGS_PARM2(regs);
               size_t size = (size_t)PT_REGS_PARM3(regs);
+              bool is_access = (ri->rp == &ksu_wr_access_krp);
               bool rootish;
 
               /* ri->data 不保证是 0，每个分支都要显式赋值 */
               d->mode = 0;
               d->buf = 0;
               d->size = 0;
+              d->strip_bit = false;
 
               if (!buf || !size)
                   return 1;
               if (!ksu_should_spoof())
                   return 1;
+
               rootish = ksu_ctx_is_rootish_n(buf, size);
-              KSU_PROBE_LOG("wr sym=%s pid=%d uid=%u size=%zu rootish=%d buf=\"%.120s\"",
-                            ri->rp->kp.symbol_name, current->pid, current_uid().val,
-                            size, rootish ? 1 : 0, buf);
+
+              /* KSU_54_PROBE_LOG_SELECT
+               *
+               * 原来这里无条件打一条日志，额度 120 条。真机实测：开机后 32s 到 40s
+               * 之间 platform_app / priv_app / untrusted_app 的 setcon 就把额度吃光了，
+               * 检测器自己的查询一条都没留下。改成只打关键的两类。
+               */
               if (rootish) {
+                  KSU_PROBE_LOG("wr-hide sym=%s pid=%d uid=%u buf=\"%.120s\"",
+                                ri->rp->kp.symbol_name, current->pid, current_uid().val, buf);
                   /* 含 root 特征词：直接回 EINVAL，不产生 decision */
                   d->mode = 1;
                   d->buf = buf;
                   d->size = size;
                   return 0;
               }
-              if (ksu_wr_is_process_class(buf)) {
-                  /* process class：保留真值，但 ret 里清掉 execmem 位。
-                   * 真机 trace 抓到的 "u:r:system_server:s0 u:r:system_server:s0 2"
-                   * 就是这条 —— 两个 context 都不含 rootish 词，词表拦不到，
-                   * 它的 execmem 是从 avd.allowed 位图里带出来的。 */
+              if (is_access) {
+                  /* KSU_54_AV_REWRITE
+                   *
+                   * access 路上所有非 root 查询都要改响应：
+                   *   seqno 归 0（和伪造 status 页的 sequence 对齐）—— 所有 class 都做
+                   *   execmem 位清掉 —— 只有 process class 做
+                   *
+                   * 后者不能无条件做：bit25 在 process class 里是 execmem，
+                   * 但在 class 105 里是另一个权限位，清了会误伤正常功能。
+                   */
+                  d->strip_bit = ksu_wr_is_process_class(buf);
+                  if (d->strip_bit)
+                      KSU_PROBE_LOG("wr-av pid=%d uid=%u class2 buf=\"%.120s\"",
+                                    current->pid, current_uid().val, buf);
                   d->mode = 2;
                   d->buf = buf;
                   d->size = size;
@@ -1747,11 +1787,10 @@ jobs:
                   return 0;
               }
               if (d->mode == 2 && d->buf) {
-                  /* 响应已经写进 d->buf，把 allowed 里的 execmem 位清掉再放行。
-                   * 长度上限用 SIMPLE_TRANSACTION_LIMIT 而不是 d->size：
-                   * 响应串比请求串长（请求 42 字节左右，响应 45 以上），
-                   * 按 d->size 截断会写坏格式。 */
-                  n = ksu_wr_strip_execmem(d->buf, SIMPLE_TRANSACTION_LIMIT);
+                  /* 响应已经写进 d->buf，按 entry 记下的 strip_bit 决定清不清位，
+                   * seqno 一律归 0。长度上限用 SIMPLE_TRANSACTION_LIMIT 而不是
+                   * d->size：响应串比请求串长，按 d->size 截断会写坏格式。 */
+                  n = ksu_wr_fix_av(d->buf, SIMPLE_TRANSACTION_LIMIT, d->strip_bit);
                   if (n > 0)
                       PT_REGS_RC(regs) = n;
               }
@@ -1882,6 +1921,22 @@ jobs:
           grep -qF 'KSU_EXECMEM_BIT' drivers/kernelsu/feature/selinux_hide.c || { echo "ERROR: execmem 位处理没打上" >&2; exit 1; }
           grep -qF 'KSU_PROBE_LOG' drivers/kernelsu/feature/selinux_hide.c || { echo "ERROR: 三条日志没打上" >&2; exit 1; }
           grep -qF 'ksu_wr_probes_install();' drivers/kernelsu/feature/selinux_hide.c || { echo "ERROR: kretprobe 没挂进 enable" >&2; exit 1; }
+          # KSU_54_SEQNO_IN_AV：光写入口那一侧归 0 不够。
+          # avd.seqno 是 latest_granting 的快照（services.c:940），原厂开机
+          # 就 load 过策略，所以它 >= 1；伪造 status 页写的是 0。
+          # 检测器把这两个数一比就判「回填不一致」，所以 access 响应里
+          # 那个 seqno 也必须归 0。这条断言放在这里，因为它要检查的
+          # 代码正是上面刚插进去的。
+          awk '/KSU_54_SEQNO_IN_AV/,/^}/' drivers/kernelsu/feature/selinux_hide.c \
+            | grep -qF 'seqno = 0;' \
+            || { echo "ERROR: access 响应里的 seqno 没归 0，会和 status 页的 0 对不上" >&2; exit 1; }
+          awk '/KSU_54_SEQNO_IN_AV/,/^}/' drivers/kernelsu/feature/selinux_hide.c \
+            | grep -qF 'KSU_EXECMEM_BIT' \
+            || { echo "ERROR: 清位那行丢了" >&2; exit 1; }
+          grep -qF 'if (strip)' drivers/kernelsu/feature/selinux_hide.c \
+            || { echo "ERROR: 清位没加 strip 条件，class 105 会被误清" >&2; exit 1; }
+          grep -qF 'd->strip_bit = ksu_wr_is_process_class(buf);' drivers/kernelsu/feature/selinux_hide.c \
+            || { echo "ERROR: entry 没设 strip_bit" >&2; exit 1; }
 
       - name: SUSFS Kconfig and defconfig
         run: |
