@@ -1650,25 +1650,44 @@ jobs:
            * linux/kernel.h 在本文件里第一次出现是 L2400 之后，
            * 而这段代码在 L1000 附近，kstrtoul 在那里是隐式声明。
            * kprobe 原子上下文里纯内存比较也最省事。 */
+          /* 判断请求里的 class 是不是 process(2)。
+           *
+           * 必须和内核取同一个字段：sel_write_access 用的是
+           *   sscanf(buf, "%s %s %hu", scon, tcon, &tclass)
+           * 只认第三个 token。
+           *
+           * 真机日志里 system_app 那条是四字段：
+           *   u:r:system_app:s0 u:r:keystore:s0 105 2
+           * 内核读到的 class 是 105，最后那个 2 是被忽略的第四个字段。
+           * 早先这里用 strrchr 取最后一个 token，就会把它误判成 process，
+           * 日志标错成 wr-av（功能上 strip=0 没动位图，但判断会跑偏）。
+           */
           static bool ksu_wr_is_process_class(const char *buf)
           {
-              const char *sp;
+              const char *p = buf;
               unsigned int cls = 0;
               int digits = 0;
+              int fields = 0;
 
               if (!buf)
                   return false;
-              sp = strrchr(buf, ' ');
-              if (!sp || !sp[1])
-                  return false;
-              sp++;
-              while (*sp >= '0' && *sp <= '9') {
+              /* 跳过前两个字段，停在第三个字段开头 */
+              while (*p && fields < 2) {
+                  while (*p == ' ' || *p == '\t' || *p == '\n')
+                      p++;
+                  while (*p && *p != ' ' && *p != '\t' && *p != '\n')
+                      p++;
+                  fields++;
+              }
+              while (*p == ' ' || *p == '\t' || *p == '\n')
+                  p++;
+              while (*p >= '0' && *p <= '9') {
                   if (++digits > 3)
                       return false;
-                  cls = cls * 10U + (unsigned int)(*sp - '0');
-                  sp++;
+                  cls = cls * 10U + (unsigned int)(*p - '0');
+                  p++;
               }
-              if (!digits || *sp)
+              if (!digits)
                   return false;
               return cls == KSU_PROCESS_CLASS;
           }
@@ -1684,23 +1703,25 @@ jobs:
            * process 权限时拿到的 execmem 位也被抹了，于是 TEE 调用失败，
            * 检测器报 TEE 损坏。
            *
-           * 这条匹配同时校验「两个 context 都是 system_server」和
-           * 「class 是 2」，字符串完全一致，容错只留给尾随空白。
+           * 这里走 sscanf 而不是逐字符比较：sel_write_access 用的是
+           * sscanf(buf, "%s %s %hu")，它容忍任意多个空白。检测器要是写成
+           * 双空格，逐字符比对就会落空、清位失效，execmem 又回来。
+           * 所以解析成三个字段再各自比较，空白的多少不影响判断。
            */
-          #define KSU_SRV_SELF  "u:r:system_server:s0 u:r:system_server:s0 2"
-          
-          static bool ksu_wr_is_server_self_process(const char *buf)
+          static bool ksu_wr_is_server_self_process(const char *buf, size_t size)
           {
-              const char *p = buf;
-              const char *want = KSU_SRV_SELF;
-              
-              if (!buf)
+              char scon[40], tcon[40];
+              unsigned int tclass = 0;
+          
+              if (!buf || !size)
                   return false;
-              while (*want) {
-                  if (*p++ != *want++)
-                      return false;
-              }
-              return *p == '\0' || *p == '\n' || *p == ' ';
+              /* %39s 限长，内容超长直接算不匹配，不会被写爆栈 */
+              if (sscanf(buf, "%39s %39s %u", scon, tcon, &tclass) != 3)
+                  return false;
+              if (tclass != KSU_PROCESS_CLASS)
+                  return false;
+              return !strcmp(scon, "u:r:system_server:s0") &&
+                     !strcmp(tcon, "u:r:system_server:s0");
           }
 
           /* 响应格式 "%x %x %x %x %u %x"，清掉 allowed 里的 execmem 位后重写。
@@ -1801,7 +1822,7 @@ jobs:
                    *   u:r:system_server:s0 u:r:system_server:s0 2
                    * 所以只认它。
                    */
-                  d->strip_bit = ksu_wr_is_server_self_process(buf);
+                  d->strip_bit = ksu_wr_is_server_self_process(buf, size);
                   if (ksu_wr_is_process_class(buf))
                       KSU_PROBE_LOG("wr-av pid=%d uid=%u strip=%d buf=\"%.120s\"",
                                     current->pid, current_uid().val,
@@ -1973,13 +1994,16 @@ jobs:
             || { echo "ERROR: 清位那行丢了" >&2; exit 1; }
           grep -qF 'if (strip)' drivers/kernelsu/feature/selinux_hide.c \
             || { echo "ERROR: 清位没加 strip 条件，class 105 会被误清" >&2; exit 1; }
-          grep -qF 'd->strip_bit = ksu_wr_is_server_self_process(buf);' drivers/kernelsu/feature/selinux_hide.c \
+          grep -qF 'd->strip_bit = ksu_wr_is_server_self_process(buf, size);' drivers/kernelsu/feature/selinux_hide.c \
             || { echo "ERROR: strip_bit 没锁到 server-self 那一条，别的进程会被误清" >&2; exit 1; }
           grep -qF 'u:r:system_server:s0 u:r:system_server:s0 2' drivers/kernelsu/feature/selinux_hide.c \
             || { echo "ERROR: KSU_SRV_SELF 缺失" >&2; exit 1; }
           awk '/^static bool ksu_wr_is_server_self_process/,/^}/' drivers/kernelsu/feature/selinux_hide.c \
-            | grep -q "return \*p ==" \
-            || { echo "ERROR: 精确匹配没做尾随空白校验" >&2; exit 1; }
+            | grep -qF 'sscanf(buf, "%39s %39s %u"' \
+            || { echo "ERROR: 匹配没走 sscanf，多空格会落空" >&2; exit 1; }
+          awk '/^static bool ksu_wr_is_server_self_process/,/^}/' drivers/kernelsu/feature/selinux_hide.c \
+            | grep -qF 'tclass != KSU_PROCESS_CLASS' \
+            || { echo "ERROR: 没校验 class==2" >&2; exit 1; }
 
       - name: SUSFS Kconfig and defconfig
         run: |
