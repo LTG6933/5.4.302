@@ -1301,8 +1301,8 @@ jobs:
           grep -qF 'KSU_54_HARDEN_EXECMOD' drivers/kernelsu/feature/selinux_hide.c || { echo "ERROR: execmem 没改名" >&2; exit 1; }
           grep -qF 'memcmp(p + i, "execmem", 8)' drivers/kernelsu/feature/selinux_hide.c || { echo "ERROR: 替换循环缺失" >&2; exit 1; }
 
-      - name: Harden zygote-domain readers (attr_scrub + context gate)
-        shell: bash
+      - name: Harden zygote-domain readers (1/2 attr_scrub + context gate)
+        run: |
         run: |
           set -euo pipefail
           cd kernel
@@ -1549,6 +1549,27 @@ jobs:
               sys.exit('ERROR: enable 里那行 pr_info 锚点出现 %d 次' % s.count(old_init))
           s = s.replace(old_init, old_init + chr(10) + '    initialize_fake_status();', 1)
 
+
+          io.open(p, 'w', encoding='utf-8').write(s)
+          print('zygote gate 1/2 打好：attr_scrub 换域判 + 加 ksu 域 + 解析 su sid')
+          PY
+          grep -qF 'KSU_54_ZYGOTE_GATE' drivers/kernelsu/feature/selinux_hide.c || { echo "ERROR: zygote gate 没打上" >&2; exit 1; }
+          grep -qF '#define KSU_ATTR_KS "u:r:ksu:s0"' drivers/kernelsu/feature/selinux_hide.c || { echo "ERROR: ksu 域没进词表" >&2; exit 1; }
+          grep -qF 'security_secctx_to_secid("u:r:su:s0", 9, &ksu_su_sid)' drivers/kernelsu/feature/selinux_hide.c || { echo "ERROR: su sid 没解析" >&2; exit 1; }
+          grep -qF 'if (!ksu_should_spoof())' drivers/kernelsu/feature/selinux_hide.c || { echo "ERROR: uid 门槛没换成域判" >&2; exit 1; }
+
+      - name: Harden zygote-domain readers (2/2 wr hooks + execmem bit + logs)
+        run: |
+          set -euo pipefail
+          cd kernel
+          python3 - <<'PY'
+          import io, sys
+          p = 'drivers/kernelsu/feature/selinux_hide.c'
+          s = io.open(p, encoding='utf-8').read()
+
+          if 'KSU_54_WR_REAL' in s:
+              print('wr hooks 已打过，跳过')
+              sys.exit(0)
 
           # ---- 11) 把 access/context 的拦截挂到真正的函数入口 ----
           # 定义必须放在 enable() 外层。205 那次栽在这里：整段插在
@@ -1847,12 +1868,12 @@ jobs:
           s = s.replace(old_m, new_m, 1)
 
           io.open(p, 'w', encoding='utf-8').write(s)
-          print('zygote gate 打好：attr_scrub 换域判 + 加 ksu 域 + 解析 su sid')
+          print('wr hooks 2/2 打好：kretprobe + execmem 位 + 三条日志')
           PY
-          grep -qF 'KSU_54_ZYGOTE_GATE' drivers/kernelsu/feature/selinux_hide.c || { echo "ERROR: zygote gate 没打上" >&2; exit 1; }
-          grep -qF '#define KSU_ATTR_KS "u:r:ksu:s0"' drivers/kernelsu/feature/selinux_hide.c || { echo "ERROR: ksu 域没进词表" >&2; exit 1; }
-          grep -qF 'security_secctx_to_secid("u:r:su:s0", 9, &ksu_su_sid)' drivers/kernelsu/feature/selinux_hide.c || { echo "ERROR: su sid 没解析" >&2; exit 1; }
-          grep -qF 'if (!ksu_should_spoof())' drivers/kernelsu/feature/selinux_hide.c || { echo "ERROR: uid 门槛没换成域判" >&2; exit 1; }
+          grep -qF 'KSU_54_WR_REAL' drivers/kernelsu/feature/selinux_hide.c || { echo "ERROR: kretprobe 段没打上" >&2; exit 1; }
+          grep -qF 'KSU_EXECMEM_BIT' drivers/kernelsu/feature/selinux_hide.c || { echo "ERROR: execmem 位处理没打上" >&2; exit 1; }
+          grep -qF 'KSU_PROBE_LOG' drivers/kernelsu/feature/selinux_hide.c || { echo "ERROR: 三条日志没打上" >&2; exit 1; }
+          grep -qF 'ksu_wr_probes_install();' drivers/kernelsu/feature/selinux_hide.c || { echo "ERROR: kretprobe 没挂进 enable" >&2; exit 1; }
 
       - name: SUSFS Kconfig and defconfig
         run: |
