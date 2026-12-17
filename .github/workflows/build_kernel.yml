@@ -2682,6 +2682,80 @@ jobs:
           git status --porcelain 2>/dev/null || true
           echo "=== UTS_RELEASE 不会再带 + ==="
 
+      - name: Pin KSU_VERSION to upstream build number
+        run: |
+          set -e
+          cd kernel
+          # Kbuild:206 里 KSU_VERSION = VERSION_BASE(30000) + RELEASE_COMMITS + VERSION_OFFSET(996)，
+          # LOCAL_COUNT 取 RELEASE_COMMITS，退而取 git rev-list --count。两者在 CI 都空：
+          #   Gitea API  git.zako.shirkneko.top:20004 是内网域名，Actions 出网不通
+          #   git count  同步源码只拷 kernel/ 目录，不带 .git
+          # 于是退化成基数 30000，管理器(35192)就常年提示「需要更新内核」。
+          #
+          # 这里按上游自己的算法算，并补上两个来源的差值：
+          #   Gitea 能通  -> 直接用它的 X-Total-Count（上游 CI 就是这么算的）
+          #   GitHub 能通 -> 用它的 commit 总数 + 校准偏移
+          #   都不通      -> 用反推常量 4196
+          #
+          # 校准偏移的来历（2026-12-17 实测）：
+          #   Gitea main = 4196  ->  30000+4196+996 = 35192（上游 APK 的 versionCode）
+          #   GitHub main = 4008 ->  差 188，因为 GitHub 是镜像，历史上有过重置
+          #   GitHub 每多一个 commit 差值保持不变，所以偏移稳定
+          # 上游若重置 GitHub 历史，重跑上面两个数求差即可。
+          CT_GITEA=$(curl -fsSk --max-time 20 -D - -o /dev/null \
+            "https://git.zako.shirkneko.top:20004/api/v1/repos/shirkneko/SukiSU/commits?sha=main&limit=1" \
+            2>/dev/null | tr -d "\r" | sed -n "s/^[Xx]-[Tt]otal-[Cc]ount:[[:space:]]*\([0-9]*\).*/\1/p" | head -1)
+          # token 有值才带 Authorization —— 空 header 会被 api.github.com 直接拒掉
+          GH_TK="${{ github.token }}"
+          HDR=()
+          if [ -n "$GH_TK" ]; then HDR=(-H "Authorization: Bearer $GH_TK"); fi
+          CT_GH=$(curl -fsSL --max-time 20 "${HDR[@]}" -D - -o /dev/null \
+            "https://api.github.com/repos/SukiSU-Nova/SukiSU-Nova/commits?sha=main&per_page=1" \
+            2>/dev/null | tr -d "\r" | sed -n "s/.*[?&]page=\([0-9]*\)>; rel=.last.*/\1/p" | head -1)
+          echo "  Gitea commit 总数: ${CT_GITEA:-<不可达>}"
+          echo "  GitHub commit 总数: ${CT_GH:-<拿不到>}"
+          OFFSET_GH=188
+          if [ -n "$CT_GITEA" ]; then
+            CT=$CT_GITEA; SRC="Gitea 真值"
+          elif [ -n "$CT_GH" ]; then
+            CT=$((CT_GH + OFFSET_GH)); SRC="GitHub($CT_GH) + 偏移 $OFFSET_GH"
+          else
+            CT=4196; SRC="反推常量"
+          fi
+          V=$((30000 + CT + 996))
+          echo "  commit 数来源: $SRC -> $CT"
+          echo "  KSU_VERSION = 30000 + $CT + 996 = $V"
+          python3 - "$V" <<'PYEOF'
+          import io, re, sys
+          v = sys.argv[1]
+          p = "drivers/kernelsu/Kbuild"
+          s = io.open(p, encoding="utf-8").read()
+          # 幂等：已经钉成纯数字就确认，不再改 —— 重跑同一份工作区也不会炸
+          m = re.search(r"^KSU_VERSION     := ([0-9]+)$", s, re.M)
+          if m:
+              if m.group(1) == v:
+                  print("  Kbuild 已是 %s，无需改动" % v)
+              else:
+                  s = re.sub(r"^KSU_VERSION     := [0-9]+$",
+                             "KSU_VERSION     := %s" % v, s, count=1, flags=re.M)
+                  io.open(p, "w", encoding="utf-8").write(s)
+                  print("  Kbuild 从 %s 改钉到 %s" % (m.group(1), v))
+              sys.exit(0)
+          old = "KSU_VERSION     := $(if $(LOCAL_COUNT),$(shell expr $(VERSION_BASE)" \
+                " + $(LOCAL_COUNT) + $(VERSION_OFFSET)),$(VERSION_BASE))"
+          if s.count(old) != 1:
+              sys.exit("ERROR: KSU_VERSION 锚点出现 %d 次" % s.count(old))
+          s = s.replace(old, "KSU_VERSION     := %s" % v, 1)
+          io.open(p, "w", encoding="utf-8").write(s)
+          print("  Kbuild 已钉到 %s" % v)
+          PYEOF
+          grep -qF "KSU_VERSION     := $V" drivers/kernelsu/Kbuild \
+            || { echo "ERROR: KSU_VERSION 没钉上" >&2; exit 1; }
+          # 单引号：让 bash 不解析 $(...) —— 双引号里 $(shell expr 会被当成命令替换
+          grep -qF 'if $(LOCAL_COUNT),$(shell expr' drivers/kernelsu/Kbuild \
+            && { echo "ERROR: 条件赋值还在，Kbuild 会把它覆盖回去" >&2; exit 1; }
+          grep -m1 "^KSU_VERSION_FULL" drivers/kernelsu/Kbuild
+
       - name: Build kernel
         run: |
           set -o pipefail
