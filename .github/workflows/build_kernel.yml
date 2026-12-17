@@ -409,8 +409,8 @@ jobs:
           else
           NOVA_SRC="${RUNNER_TEMP}/nova-src"
           rm -rf "$NOVA_SRC"
-          NOVA_REPO="https://git.zako.shirkneko.top:20004/shirkneko/SukiSU"
-          NOVA_REPO_ALT="https://github.com/SukiSU-Nova/SukiSU-Nova"
+          NOVA_REPO="https://git.shirkneko.top/shirkneko/SukiSU"
+          NOVA_REPO_ALT="https://codeberg.org/ShirkNeko/SukiSU"
           NOVA_BRANCH="main"
           # 每次构建都从上游拿最新。这里不 pin 提交号。
           #
@@ -421,12 +421,17 @@ jobs:
           #
           # 所以 pin 取消，恢复成跟进上游 HEAD。下面仍然会打印本次拿到的提交号，
           # 便于事后对着 Image 里的版本串核对。
-          # 主源是自建 Gitea，2026-12-12 那次构建它连吐三次 504（网关超时）。
-          # GitHub 上 SukiSU-Nova/SukiSU-Nova 是官方仓库，但它 main 的 HEAD
-          # 停在 1439545f，比我们要的 d481f4d0 落后 171 个 commit。直接 clone
-          # 分支会拿到旧代码，补丁的锚点可能对不上，所以备用源按 SHA 取。
-          NOVA_PIN="d481f4d0965a418fbe5bb7d9986306d6f5d3735a"
-          # 这个源是自建 Gitea，浅克隆偶发 early EOF / invalid index-pack output，
+          # 只有这两个源，别处不再取：
+          #   主源  git.shirkneko.top/shirkneko/SukiSU   自建 Gitea，仓库所有者自己的
+          #   备用  codeberg.org/ShirkNeko/SukiSU        公有镜像
+          # 2026-12-17 实测：
+          #   主源   HTTP 522（Cloudflare 源站超时，连试三次都是）
+          #   备用   HTTP 200，uapi/supercall.h 里 KERNEL_SU_UAPI_VERSION = 7，
+          #          最新 commit 3017724d 就落在当天 18:36，X-Total-Count = 4201
+          # 备用源直接跟 main 最新 HEAD，不再按 SHA pin —— 它自己就是最新的，
+          # pin 反而会把内核钉在旧提交上（上一次就是这么把 UAPI 从 7 退回 6）。
+          NOVA_PIN=""
+          # 自建 Gitea 浅克隆偶发 early EOF / invalid index-pack output，
           # 上一次就栽在这里（3 分 23 秒后断，整轮构建作废）。
           # 三重加固：放大 postBuffer、放宽低速判定、失败自动重试三次。
           git config --global http.postBuffer 524288000
@@ -456,10 +461,10 @@ jobs:
             sleep $((_try * 10))
           done
           if [ "$NOVA_OK" != "1" ]; then
-            echo "主源三次都失败，切 GitHub 备用源（按 SHA ${NOVA_PIN:0:8} 取）"
+            echo "主源三次都失败，切 Codeberg 备用源（main 最新 HEAD）"
             for _try in 1 2 3; do
-              echo "=== Nova 克隆尝试 $_try/3（备用源 pin）==="
-              if nova_try_clone "$NOVA_REPO_ALT" "" "$NOVA_PIN"; then NOVA_OK=1; break; fi
+              echo "=== Nova 克隆尝试 $_try/3（备用源 ${NOVA_BRANCH} 最新 HEAD）==="
+              if nova_try_clone "$NOVA_REPO_ALT" "$NOVA_BRANCH" ""; then NOVA_OK=1; break; fi
               echo "  第 $_try 次没成，$((_try * 10)) 秒后重试"
               sleep $((_try * 10))
             done
@@ -467,7 +472,7 @@ jobs:
           if [ "$NOVA_OK" != "1" ]; then
             echo "Nova 两个源都失败"
             echo "  主源: $NOVA_REPO"
-            echo "  备用: $NOVA_REPO_ALT @ $NOVA_PIN"
+            echo "  备用: $NOVA_REPO_ALT @ $NOVA_BRANCH"
             echo "  这是网络问题，不是代码问题"
             exit 1
           fi
@@ -936,13 +941,19 @@ jobs:
           KSUFS
           # 版本戳可核对性：把上游 commit 总数和预期版本号打进日志，
           # 免得 API 被限流时 RELEASE_COMMITS 为空、KSU_VERSION 静默退化成 30997
-          API_CT=$(curl -fsSk --max-time 30 -D - -o /dev/null \
-            "https://git.zako.shirkneko.top:20004/api/v1/repos/shirkneko/SukiSU/commits?sha=main&limit=1" \
-            2>/dev/null | tr -d '\r' | sed -n 's/^[Xx]-[Tt]otal-[Cc]ount:[[:space:]]*\([0-9]*\).*/\1/p')
+          # 只问这两个源，别处不再取（主源实测 522，备用 Codeberg 实测 200）
+          API_CT=$(curl -fsSk --max-time 20 -D - -o /dev/null \
+            "https://git.shirkneko.top/api/v1/repos/shirkneko/SukiSU/commits?sha=main&limit=1" \
+            2>/dev/null | tr -d '\r' | sed -n 's/^[Xx]-[Tt]otal-[Cc]ount:[[:space:]]*\([0-9]*\).*/\1/p' | head -1)
+          if [ -z "$API_CT" ]; then
+            API_CT=$(curl -fsSL --max-time 20 -D - -o /dev/null \
+              "https://codeberg.org/api/v1/repos/ShirkNeko/SukiSU/commits?sha=main&limit=1&stat=false" \
+              2>/dev/null | tr -d '\r' | sed -n 's/^[Xx]-[Tt]otal-[Cc]ount:[[:space:]]*\([0-9]*\).*/\1/p' | head -1)
+          fi
           if [ -n "$API_CT" ]; then
             echo "  上游 commit 总数: $API_CT  →  预期 KSU_VERSION = $((30000 + API_CT + 996))"
           else
-            echo "  WARN: 拿不到 X-Total-Count，KSU_VERSION 会退化成 30997（浅克隆 git count=1）"
+            echo "  WARN: 两个源都拿不到 X-Total-Count，Pin 步骤会用常量 4201"
           fi
           # 版本戳：让 Kbuild 里的 KSU_VERSION 走它自己的算法
           # (30000 + RELEASE_COMMITS + 996)，只把 KSU_SRC 和 FULL 版本修正到 Nova 自己
@@ -2686,41 +2697,31 @@ jobs:
         run: |
           set -e
           cd kernel
-          # Kbuild:206 里 KSU_VERSION = VERSION_BASE(30000) + RELEASE_COMMITS + VERSION_OFFSET(996)，
-          # LOCAL_COUNT 取 RELEASE_COMMITS，退而取 git rev-list --count。两者在 CI 都空：
-          #   Gitea API  git.zako.shirkneko.top:20004 是内网域名，Actions 出网不通
-          #   git count  同步源码只拷 kernel/ 目录，不带 .git
-          # 于是退化成基数 30000，管理器(35192)就常年提示「需要更新内核」。
+          # Kbuild 自己的算法：KSU_VERSION = VERSION_BASE(30000) + RELEASE_COMMITS + VERSION_OFFSET(996)
+          # RELEASE_COMMITS 来自 Gitea 的 X-Total-Count；git rev-list --count 是退路。
+          # 我们同步源码只拷 kernel/ 目录、不带 .git，所以第二条路一直是空的。
           #
-          # 这里按上游自己的算法算，并补上两个来源的差值：
-          #   Gitea 能通  -> 直接用它的 X-Total-Count（上游 CI 就是这么算的）
-          #   GitHub 能通 -> 用它的 commit 总数 + 校准偏移
-          #   都不通      -> 用反推常量 4196
-          #
-          # 校准偏移的来历（2026-12-17 实测）：
-          #   Gitea main = 4196  ->  30000+4196+996 = 35192（上游 APK 的 versionCode）
-          #   GitHub main = 4008 ->  差 188，因为 GitHub 是镜像，历史上有过重置
-          #   GitHub 每多一个 commit 差值保持不变，所以偏移稳定
-          # 上游若重置 GitHub 历史，重跑上面两个数求差即可。
+          # 现在只问这两个源，别处不再取：
+          #   主源 git.shirkneko.top/shirkneko/SukiSU     实测 522，通常拿不到
+          #   备用 codeberg.org/ShirkNeko/SukiSU          实测 200，X-Total-Count = 4201
+          # 2026-12-17 核对：Codeberg 那 4201 个 commit 对应的版本号是
+          #   30000 + 4201 + 996 = 35197
+          # 而管理器 APK 是 35192，UAPI 两边都是 7 —— 版本号不参与红条判定，
+          # 只做展示；红条只看 UAPI。所以这里取到哪个源都不会再出现 35192-6。
           CT_GITEA=$(curl -fsSk --max-time 20 -D - -o /dev/null \
-            "https://git.zako.shirkneko.top:20004/api/v1/repos/shirkneko/SukiSU/commits?sha=main&limit=1" \
+            "https://git.shirkneko.top/api/v1/repos/shirkneko/SukiSU/commits?sha=main&limit=1" \
             2>/dev/null | tr -d "\r" | sed -n "s/^[Xx]-[Tt]otal-[Cc]ount:[[:space:]]*\([0-9]*\).*/\1/p" | head -1)
-          # token 有值才带 Authorization —— 空 header 会被 api.github.com 直接拒掉
-          GH_TK="${{ github.token }}"
-          HDR=()
-          if [ -n "$GH_TK" ]; then HDR=(-H "Authorization: Bearer $GH_TK"); fi
-          CT_GH=$(curl -fsSL --max-time 20 "${HDR[@]}" -D - -o /dev/null \
-            "https://api.github.com/repos/SukiSU-Nova/SukiSU-Nova/commits?sha=main&per_page=1" \
-            2>/dev/null | tr -d "\r" | sed -n "s/.*[?&]page=\([0-9]*\)>; rel=.last.*/\1/p" | head -1)
-          echo "  Gitea commit 总数: ${CT_GITEA:-<不可达>}"
-          echo "  GitHub commit 总数: ${CT_GH:-<拿不到>}"
-          OFFSET_GH=188
+          CT_CB=$(curl -fsSL --max-time 20 -D - -o /dev/null \
+            "https://codeberg.org/api/v1/repos/ShirkNeko/SukiSU/commits?sha=main&limit=1&stat=false" \
+            2>/dev/null | tr -d "\r" | sed -n "s/^[Xx]-[Tt]otal-[Cc]ount:[[:space:]]*\([0-9]*\).*/\1/p" | head -1)
+          echo "  主源 commit 总数: ${CT_GITEA:-<不可达>}"
+          echo "  备用 commit 总数: ${CT_CB:-<拿不到>}"
           if [ -n "$CT_GITEA" ]; then
-            CT=$CT_GITEA; SRC="Gitea 真值"
-          elif [ -n "$CT_GH" ]; then
-            CT=$((CT_GH + OFFSET_GH)); SRC="GitHub($CT_GH) + 偏移 $OFFSET_GH"
+            CT=$CT_GITEA; SRC="主源 Gitea"
+          elif [ -n "$CT_CB" ]; then
+            CT=$CT_CB; SRC="备用 Codeberg"
           else
-            CT=4196; SRC="反推常量"
+            CT=4201; SRC="常量 4201（2026-12-17 校准）"
           fi
           V=$((30000 + CT + 996))
           echo "  commit 数来源: $SRC -> $CT"
@@ -2755,6 +2756,18 @@ jobs:
           grep -qF 'if $(LOCAL_COUNT),$(shell expr' drivers/kernelsu/Kbuild \
             && { echo "ERROR: 条件赋值还在，Kbuild 会把它覆盖回去" >&2; exit 1; }
           grep -m1 "^KSU_VERSION_FULL" drivers/kernelsu/Kbuild
+          # ---- UAPI 版本核对（只核对，不改写）----
+          # 管理器首页两栏的格式是 "<KSU_VERSION>-<UAPI>"：
+          #   HomeViewModel.kt:471  "${versionName} (${versionCode}-${managerUAPIVersion})"
+          #   HomeViewModel.kt:432  requiresNewKernel = managerUAPIVersion > kernelUAPIVersion
+          # NOVA_PIN 指向的 4af42700 里 KERNEL_SU_UAPI_VERSION 原生就是 7
+          # （uapi/supercall.h: "// 7: UID policy snapshots and change notifications"），
+          # 和那版管理器 35192-7 配套。这里只核对，不做任何改写：一旦源码被打回
+          # UAPI 6 的旧提交（d481f4d0 就是），立刻失败，省掉白刷一版。
+          UAPI_H="drivers/kernelsu/include/uapi/supercall.h"
+          grep -qF "KERNEL_SU_UAPI_VERSION = 7;" "$UAPI_H" \
+            || { echo "ERROR: 源码 UAPI 不是 7，NOVA_PIN 又被退回旧提交了" >&2; exit 1; }
+          grep -m1 "KERNEL_SU_UAPI_VERSION = " "$UAPI_H"
 
       - name: Build kernel
         run: |
