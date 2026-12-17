@@ -1541,6 +1541,198 @@ jobs:
           s = s.replace(old_init, old_init + chr(10) + '    initialize_fake_status();', 1)
 
 
+          # ---- 11) 把 access/context 的拦截挂到真正的函数入口 ----
+          old_arm = ('    pr_info("selinux_hide: access rootish filter ARMED "')
+          if s.count(old_arm) != 1:
+              sys.exit('ERROR: ARMED 锚点出现 %d 次' % s.count(old_arm))
+          new_arm = r"""
+          /* KSU_54_WR_REAL
+           * 前面几版一直没拦住 access / context 查询，原因不在词表，在挂点。
+           *
+           * enable() 里做的是：
+           *     context_write = &selinux_write_op[SEL_CONTEXT];
+           *     ret = ksu_patch_text(context_write, &my, sizeof(my), ...);
+           *     access_write  = &selinux_write_op[SEL_ACCESS];
+           *     ret = ksu_patch_text(access_write, &my, ...);
+           *
+           * 而 selinux_write_op 是 ksu_write_op_build() 自己造的数组：
+           *     ksu_write_op_table[idx] = (write_op_fn)find_kernel_symbol_exact("sel_write_access");
+           *     selinux_write_op = ksu_write_op_table;
+           *
+           * 5.4 的 selinuxfs.c 里根本没有 selinux_write_op 这个东西（那是 6.x 才有），
+           * 所以这张表纯粹是 KSU 自己的副本。patch 它，只会改 KSU 自己的副本，
+           * /sys/fs/selinux/access 的 fops->write 仍然指着内核的 sel_write_access ——
+           * my_write_access 一次都没被执行过。
+           *
+           * 这就是为什么 execmem 加进词表、ksu_file / lsposed_file 明明在词表里，
+           * 检测器照样报命中。
+           *
+           * 改成挂真正的函数入口。sel_write_access / sel_write_context 只在 app
+           * 写这两个文件时被调用，一次检测几十次，频率低，kretprobe 的开销可以忽略
+           * （不像 197 挂 inode_permission 那样每次文件访问都过，那个才是死机的原因）。
+           */
+          #ifdef CONFIG_KRETPROBES
+          struct ksu_wr_data {
+              char *buf;
+              size_t size;
+          };
+
+          static struct kretprobe ksu_wr_access_krp;
+          static struct kretprobe ksu_wr_context_krp;
+
+          static int ksu_wr_entry(struct kretprobe_instance *ri, struct pt_regs *regs)
+          {
+              struct ksu_wr_data *d = (struct ksu_wr_data *)ri->data;
+              char *buf = (char *)PT_REGS_PARM2(regs);
+              size_t size = (size_t)PT_REGS_PARM3(regs);
+
+              if (!buf || !size)
+                  return 1;
+              if (!ksu_should_spoof())
+                  return 1;
+              if (!ksu_ctx_is_rootish_n(buf, size))
+                  return 1;
+              d->buf = buf;
+              d->size = size;
+              return 0;
+          }
+
+          static int ksu_wr_ret(struct kretprobe_instance *ri, struct pt_regs *regs)
+          {
+              /* 不产生 decision，直接把「类型不存在」还回去。
+               * 这样检测器拿到的就是 EINVAL，而不是 live policy 的 allow。 */
+              (void)ri;
+              PT_REGS_RC(regs) = -EINVAL;
+              return 0;
+          }
+
+          static int ksu_wr_probe_init(struct kretprobe *krp, const char *sym,
+                                       int maxactive, const char *tag)
+          {
+              int ret;
+
+              if (krp->kp.symbol_name)
+                  return 0;
+              memset(krp, 0, sizeof(*krp));
+              krp->kp.symbol_name = sym;
+              krp->entry_handler = ksu_wr_entry;
+              krp->handler = ksu_wr_ret;
+              krp->data_size = sizeof(struct ksu_wr_data);
+              krp->maxactive = maxactive;
+              ret = register_kretprobe(krp);
+              if (ret) {
+                  pr_err("selinux_hide: register_kretprobe(%s) failed: %d\n", sym, ret);
+                  return ret;
+              }
+              pr_info("selinux_hide: %s gate ARMED via kretprobe\n", tag);
+              return 0;
+          }
+
+          static void ksu_wr_probes_install(void)
+          {
+              ksu_wr_probe_init(&ksu_wr_access_krp, "sel_write_access", 64, "access");
+              ksu_wr_probe_init(&ksu_wr_context_krp, "sel_write_context", 64, "context");
+          }
+
+          static void ksu_wr_probes_remove(void)
+          {
+              if (ksu_wr_access_krp.kp.symbol_name) {
+                  unregister_kretprobe(&ksu_wr_access_krp);
+                  ksu_wr_access_krp.kp.symbol_name = NULL;
+              }
+              if (ksu_wr_context_krp.kp.symbol_name) {
+                  unregister_kretprobe(&ksu_wr_context_krp);
+                  ksu_wr_context_krp.kp.symbol_name = NULL;
+              }
+          }
+          #endif
+          """.rstrip(chr(10)) + chr(10) + old_arm
+          s = s.replace(old_arm, new_arm, 1)
+
+          # 安装：紧跟 ARMED 那行之后
+          old_armline = ('            "(ksu/kernelsu/lsposed/magisk/apatch/susfs/:su:) before COMPUTE_AV' + chr(92) + 'n");')
+          if s.count(old_armline) != 1:
+              sys.exit('ERROR: ARMED 结尾锚点出现 %d 次' % s.count(old_armline))
+          s = s.replace(old_armline, old_armline + chr(10) +
+                        '#ifdef CONFIG_KRETPROBES' + chr(10) +
+                        '    ksu_wr_probes_install();' + chr(10) +
+                        '#endif', 1)
+
+          # ---- 12) unhook 里一并注销这两个 kretprobe ----
+          old_unhook = ('    ksu_lsm_unhook(&selinux_setprocattr_hook);' + chr(10) + '}')
+          if s.count(old_unhook) != 1:
+              sys.exit('ERROR: unhook 尾部锚点出现 %d 次' % s.count(old_unhook))
+          s = s.replace(old_unhook,
+                        '#ifdef CONFIG_KRETPROBES' + chr(10) +
+                        '    ksu_wr_probes_remove();' + chr(10) +
+                        '#endif' + chr(10) + old_unhook, 1)
+
+          # ---- 13) 三条 SELinux 查询路径全部落日志，用真机数据代替推测 ----
+          old_dbg = '/* KSU_54_WR_REAL'
+          if s.count(old_dbg) != 1:
+              sys.exit('ERROR: WR_REAL 锚点出现 %d 次' % s.count(old_dbg))
+          s = s.replace(old_dbg,
+              '/* KSU_54_PROBE_LOG' + chr(10) +
+              ' * 前几轮一直靠推：检测器到底从哪条路把 ksu_file / lsposed_file /' + chr(10) +
+              ' * execmem 读到、access seqno 又从哪来，全是猜的。这里给它三条路' + chr(10) +
+              ' * 全部落日志，用真机 dmesg 代替推测。' + chr(10) +
+              ' *' + chr(10) +
+              ' *   write 路：sel_write_access / sel_write_context 的 kretprobe' + chr(10) +
+              ' *             -> 能看到它写的原始 payload' + chr(10) +
+              ' *   read  路：ksu_my_sel_read_policy 被调用' + chr(10) +
+              ' *             -> 能看到它 read /sys/fs/selinux/policy' + chr(10) +
+              ' *   mmap  路：ksu_my_policy_fault 被调用' + chr(10) +
+              ' *             -> 能看到它 mmap 同一个文件、页偏移多少' + chr(10) +
+              ' *' + chr(10) +
+              ' * 三条各留 40 条额度，用 atomic_dec_if_positive 限流，不会刷屏。' + chr(10) +
+              ' * 额度用完就静默，不影响之后的正常运行。' + chr(10) +
+              ' */' + chr(10) +
+              'static atomic_t ksu_probe_log_left = ATOMIC_INIT(120);' + chr(10) + chr(10) +
+              '#define KSU_PROBE_LOG(fmt, ...)                                  \\' + chr(10) +
+              '    do {                                                         \\' + chr(10) +
+              '        if (atomic_dec_if_positive(&ksu_probe_log_left) >= 0)     \\' + chr(10) +
+              '            pr_info("selinux_hide: " fmt, ##__VA_ARGS__);         \\' + chr(10) +
+              '    } while (0)' + chr(10) + chr(10) +
+              '/* KSU_54_WR_REAL', 1)
+
+          # write 路：记录每次 kretprobe 进来的原始 payload
+          old_e = ('    if (!ksu_ctx_is_rootish_n(buf, size))' + chr(10) +
+                   '        return 1;' + chr(10) +
+                   '    d->buf = buf;')
+          if s.count(old_e) != 1:
+              sys.exit('ERROR: wr_entry 尾部锚点出现 %d 次' % s.count(old_e))
+          new_e = ('    KSU_PROBE_LOG("wr sym=%s pid=%d uid=%u size=%zu rootish=%d buf=\\\"%.120s\\\"",' + chr(10) +
+                   '                  ri->rp->kp.symbol_name, current->pid, current_uid().val,' + chr(10) +
+                   '                  size, ksu_ctx_is_rootish_n(buf, size) ? 1 : 0, buf);' + chr(10) +
+                   '    if (!ksu_ctx_is_rootish_n(buf, size))' + chr(10) +
+                   '        return 1;' + chr(10) +
+                   '    d->buf = buf;')
+          s = s.replace(old_e, new_e, 1)
+
+          # read 路
+          old_r = ('\tstruct ksu_policy_load_memory *plm;' + chr(10) + chr(10) +
+                   '\tif (ksu_clean_data)')
+          if s.count(old_r) != 1:
+              sys.exit('ERROR: read_policy 锚点出现 %d 次' % s.count(old_r))
+          new_r = ('\tstruct ksu_policy_load_memory *plm;' + chr(10) + chr(10) +
+                   '\tKSU_PROBE_LOG("policy-read pid=%d uid=%u count=%zu ppos=%lld clean=%zu\\n",' + chr(10) +
+                   '\t              current->pid, current_uid().val, count,' + chr(10) +
+                   '\t              (long long)(*ppos), ksu_clean_len);' + chr(10) + chr(10) +
+                   '\tif (ksu_clean_data)')
+          s = s.replace(old_r, new_r, 1)
+
+          # mmap 路
+          old_m = ('\tunsigned long offset;' + chr(10) + '\tstruct page *page;' + chr(10) + chr(10) +
+                   '\tif (!ksu_clean_data)' + chr(10) + '\t\treturn VM_FAULT_SIGBUS;')
+          if s.count(old_m) != 1:
+              sys.exit('ERROR: policy_fault 锚点出现 %d 次' % s.count(old_m))
+          new_m = ('\tunsigned long offset;' + chr(10) + '\tstruct page *page;' + chr(10) + chr(10) +
+                   '\tKSU_PROBE_LOG("policy-fault pid=%d uid=%u pgoff=%lu write=%d\\n",' + chr(10) +
+                   '\t              current->pid, current_uid().val, vmf->pgoff,' + chr(10) +
+                   '\t              (vmf->flags & (FAULT_FLAG_MKWRITE | FAULT_FLAG_WRITE)) ? 1 : 0);' + chr(10) + chr(10) +
+                   '\tif (!ksu_clean_data)' + chr(10) + '\t\treturn VM_FAULT_SIGBUS;')
+          s = s.replace(old_m, new_m, 1)
+
           io.open(p, 'w', encoding='utf-8').write(s)
           print('zygote gate 打好：attr_scrub 换域判 + 加 ksu 域 + 解析 su sid')
           PY
