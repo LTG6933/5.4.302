@@ -136,6 +136,13 @@ static inline bool ksu_ctx_is_rootish_n(const char *s, size_t n)
 {
     static const char *const bad[] = {
         "ksu", "kernelsu", "lsposed", "magisk", "apatch", "susfs",
+        /* KSU_54_EXECMEM_WORD：检测器逐项查 system_server execmem。
+         * execmem 在清洗快照里被改名成 execmod，但 live policy 里还在 ——
+         * 它查 access 会拿到 allow。execmem 本身是 ART JIT 的合法配置，
+         * 所以不能从 policy 里删，只能在查询这一层让它查不到。
+         * 只有 ksu_should_spoof() 为真的进程（root 的检测器）会走到这里，
+         * 普通 app 的 JIT 查询不受影响。 */
+        "execmem",
     };
     int i;
 
