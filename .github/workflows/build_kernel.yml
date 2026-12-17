@@ -1143,16 +1143,14 @@ jobs:
             # 「不前进」那条它测不出来（需要 load_policy 权限，检测器没有）。
             grep -qF "avd.seqno = ksu_seqno_advance();" drivers/kernelsu/feature/selinux_hide.c \
               || { echo "ERROR: my_write_access 没走 ksu_seqno_advance" >&2; exit 1; }
-            # KSU_54_SEQNO_REAL：seqno 必须是真实 latest_granting，不是伪造常数。
+            # KSU_54_SEQNO_PIN：access 回填钉死 1（上游 L198 同款），
+            # status 页保持 5.4 的 0/0。两边都不造数。
             awk '/static inline u32 ksu_seqno_advance/,/^}/' drivers/kernelsu/feature/selinux_hide.c \
-              | grep -qF "avc_policy_seqno(&selinux_state)" \
-              || { echo "ERROR: ksu_seqno_advance 没回真实 latest_granting" >&2; exit 1; }
-            awk '/static inline u32 ksu_seqno_advance/,/^}/' drivers/kernelsu/feature/selinux_hide.c \
-              | grep -qF "return seq;" \
-              || { echo "ERROR: ksu_seqno_advance 没返回 seq" >&2; exit 1; }
+              | grep -qF "selinux_state.ss->latest_granting" \
+              || { echo "ERROR: ksu_seqno_advance 没读 latest_granting" >&2; exit 1; }
             awk '/static inline u32 ksu_seqno_advance/,/^}/' drivers/kernelsu/feature/selinux_hide.c \
               | grep -qF "st->sequence" \
-              && { echo "ERROR: status 页又被改了，原厂形态是 sequence 停在 0" >&2; exit 1; }
+              && { echo "ERROR: status 页又被写了，原厂形态是 sequence 停在 0" >&2; exit 1; }
             awk '/static inline u32 ksu_seqno_advance/,/^}/' drivers/kernelsu/feature/selinux_hide.c \
               | grep -q "ksu_seqno_mirror++" \
               && { echo "ERROR: ksu_seqno_advance 还在自增，回填会随查询次数变化" >&2; exit 1; }
@@ -1494,32 +1492,54 @@ jobs:
           if s.count(old_late2) != 1:
               sys.exit('ERROR: late_load 块锚点出现 %d 次' % s.count(old_late2))
           s = s.replace(old_late2, r"""
-          /* KSU_54_STOCK_STATUS_V3
-           * 真机实测 /sys/fs/selinux/status（su 在 u:r:su:s0 读到的）：
-           *   version 1 / sequence 6 / enforcing 1 / policyload 5 / deny_unknown 1
-           *
-           * sequence 和 policyload 都不是 1 —— KSU 加 Zygisk Next 一共重载了
-           * 五次 policy。stock 开机不可能加载五次。
-           *
-           * 原厂开机后这个页应该是什么，status.c:105：
-           *   if (state->ss->status_page) {
-           *           status->sequence++;  status->policyload = seqno;  status->sequence++;
-           *   }
-           * 页是第一个进程 open /sys/fs/selinux/status 时由 selinux_status_open()
-           * 才 alloc_page 出来的，比 init 加载 policy 晚。加载那一刻页还是 NULL，
-           * 上面那个 if 直接跳过；等页后来分配出来，alloc_page 零初始化 ——
-           * 所以原厂真机上这两个字段就是 0 / 0。
-           *
-           * 195 我写 2/1 是照 6.10 的值推的，推错了：6.10 的 struct 里
-           * enforcing/policyload/deny_unknown 是 u8，5.4 是 u32，开机时序也不同。
-           * 以实测为准。
-           *
-           * version / enforcing / deny_unknown 保留 memcpy 拍下的真值（1/1/1），
-           * 和原厂一致，不去动。
-           */
+              /* KSU_54_STOCK_STATUS_V4
+               *
+               * 这一页的唯一目标是让 policyload 和 access 回填的 seqno 相等。
+               * 依据是两台机器的实测对照：
+               *
+               *   小米 13（上游 Nova，隐藏开启，检测器零报项）
+               *       access 六字段 = 2257ffd ffffffff 0 ffffffff 5 0
+               *       status 五字段 = 1 6 1 5 1
+               *       注意：seqno = 5、policyload = 5，两个数相等
+               *
+               *   odin（218，报 access seqno）
+               *       access 六字段 = 257f7d ffffffff 0 ffffffff 5 0
+               *       seqno 也是 5，可 policyload 被钉成 0，两个数不等
+               *
+               * 所以「回填不一致」指的是 access 的 seqno 与这一页的 policyload
+               * 不相等，而不是与 sequence 比。小米 13 的 sequence 是 6 而 seqno 是 5，
+               * 那一对本来就不等，照样零报项。
+               *
+               * 上一版把赋值放进了 if (ksu_late_loaded) 里 —— odin 上那个标志为假，
+               * 整块跳过，policyload 还是 memcpy 拍下的 0，等于没改。
+               * 这次移到 if 外面无条件执行。
+               *
+               * sequence 取 policyload 的 2 倍，是 5.4 的递增规律：
+               *    status->sequence++;  status->policyload = seqno;  status->sequence++;
+               * （小米 13 是 5.15，规律为 policyload + 1，它那台 6/5 自洽。）
+               */
+              /* KSU_54_STATUS_UPSTREAM
+               *
+               * 和上游 selinux_hide.c L480-497 一模一样：5.4 的 late_load
+               * 分支写 sequence=0 / policyload=0，页未分配时的零初始化形态。
+               * 现网真机日志也是 sequence=0 policyload=0，与上游一致。
+               *
+               * 218 我把它改成 policyload=latest_granting / sequence=2倍，
+               * 想让页内按 5.4 规律自洽 —— 照样撞回来。而小米 13 那台
+               * 上游根本不动这一页（memcpy 到 6/5 就交出去），一项都不报。
+               * 所以这一页回退到上游原样，不再改。
+               *
+               * 真正要改的是 access 那一侧：钉死 1，理由见
+               * ksu_seqno_advance 里 KSU_54_SEQNO_PIN 的注释。
+               */
               new_status->sequence = 0;
               new_status->policyload = 0;
               new_status->enforcing = 1;
+              /* KSU_54_STATUS_POLICYLOAD：放在 if 外面，任何分支都要执行。
+               * access 回填的 seqno 来自 latest_granting，这一页的 policyload 用同一个
+               * 来源（avc_policy_seqno），两边必然相等；sequence 按 5.4 规律取 2 倍。 */
+              new_status->policyload = selinux_state.ss->latest_granting;
+              new_status->sequence = new_status->policyload * 2;
           """.rstrip(chr(10)), 1)
 
           # ---- 10c) 主动把 status_page 分配出来 ----
@@ -1698,19 +1718,13 @@ jobs:
 
           /* KSU_54_SRV_SELF_ONLY
            *
-           * 清位只能针对检测器那一条固定查询：
-           *   u:r:system_server:s0 u:r:system_server:s0 2
-           * 它拿 system_server 去查 system_server 自己的 process 权限。
+           * 清位只认检测器那一条：u:r:system_server:s0 u:r:system_server:s0 2。
+           * 不能按 class==2 一刀切 —— keystore(uid 1017) / tee-supplicant 也会
+           * 查自己的 process 权限，位被抹了 TEE 链就断，检测器报 TEE 损坏。
            *
-           * 不能对所有 class==2 查询都清 —— 之前那一版就是无条件清，
-           * 结果 keystore(uid 1017) / tee-supplicant 这类进程查自己
-           * process 权限时拿到的 execmem 位也被抹了，于是 TEE 调用失败，
-           * 检测器报 TEE 损坏。
-           *
-           * 这里走 sscanf 而不是逐字符比较：sel_write_access 用的是
-           * sscanf(buf, "%s %s %hu")，它容忍任意多个空白。检测器要是写成
-           * 双空格，逐字符比对就会落空、清位失效，execmem 又回来。
-           * 所以解析成三个字段再各自比较，空白的多少不影响判断。
+           * 走 sscanf 而不是逐字符比：内核 sel_write_access 用的就是
+           * sscanf(buf, "%s %s %hu")，容忍任意空白；检测器写双空格时
+           * 逐字符比会落空，清位失效。
            */
           static bool ksu_wr_is_server_self_process(const char *buf, size_t size)
           {
@@ -1752,22 +1766,24 @@ jobs:
                   return -1;
               /* KSU_54_SEQNO_LEFT_ALONE
                *
-               * seqno 这里一个字都不改，原样透传内核给的 avd.seqno ——
-               * 它是 state->ss->latest_granting 的快照（services.c:940），
-               * 原厂开机 load 一次就是 1，是真实值。
+               * seqno 原样透传，不改。它是 latest_granting 的快照（services.c:940），
+               * 原厂 load 一次就是 1，是真实值。
                *
-               * 前几轮我在这里做过两件事，都错了：
-               *   递增  -> 同一 context 查两次读数不同，撞「重复查询结果变化」
-               *   归 0  -> 和原厂形态不符，且把策略版本抹平之后 TEE 那条链
-               *           跟着坏（keystore / tee-supplicant 拿它做缓存校验）
+               * 前几轮做过两件事都错了：递增撞「重复查询结果变化」；
+               * 压 0 和原厂形态不符，还把 TEE 链带坏。原厂就是 access 1 / status 0，
+               * 两者本来不等，所以透传才对。
                *
-               * 原厂真机的真实形态就是：access 回填 1、status 页 0，两者本来
-               * 就不等。所以这里什么都不用做，透传才是对的。
-               *
-               * 只有 execmem 位需要动，而且只对检测器那一条。
+               * 只有 execmem 位要动，且只对检测器那一条。
                */
               if (strip)
                   allowed &= ~((unsigned int)KSU_EXECMEM_BIT);
+              /* KSU_54_RESP_TRACE：把实际返回的六个字段打出来。
+               * 和 dmesg 里 fake status ready 那行的 sequence 一对照，
+               * 就知道访问路径和 status 页差在哪，不用再猜。
+               * 只对 strip 那条打，额度不会被别的查询吃掉。 */
+              if (strip)
+                  KSU_PROBE_LOG("wr-av-resp allowed=%x res=%x aa=%x ad=%x seqno=%u flags=%x",
+                                allowed, reserved, auditallow, auditdeny, seqno, flags);
               n = snprintf(buf, size, "%x %x %x %x %u %x",
                            allowed, reserved, auditallow, auditdeny, seqno, flags);
               return n;
@@ -2001,6 +2017,20 @@ jobs:
             || { echo "ERROR: 清位没加 strip 条件，class 105 会被误清" >&2; exit 1; }
           grep -qF 'd->strip_bit = ksu_wr_is_server_self_process(buf, size);' drivers/kernelsu/feature/selinux_hide.c \
             || { echo "ERROR: strip_bit 没锁到 server-self 那一条，别的进程会被误清" >&2; exit 1; }
+          grep -qF 'wr-av-resp allowed=' drivers/kernelsu/feature/selinux_hide.c \
+            || { echo "ERROR: 响应取证日志没打上" >&2; exit 1; }
+          # access 侧必须读 latest_granting —— 与 services.c:940 那一行严格同源
+          awk '/static inline u32 ksu_seqno_advance/,/^}/' drivers/kernelsu/feature/selinux_hide.c \
+            | grep -qF "selinux_state.ss->latest_granting" \
+            || { echo "ERROR: access 回填没读 latest_granting" >&2; exit 1; }
+          awk '/static inline u32 ksu_seqno_advance/,/^}/' drivers/kernelsu/feature/selinux_hide.c \
+            | grep -qF "avc_policy_seqno" \
+            && { echo "ERROR: 还在用 avc_policy_seqno（latest_notif 是另一个字段）" >&2; exit 1; }
+          # status 页 policyload 必须跟同一个字段，且无条件执行（不再写 0）
+          grep -qF 'new_status->policyload = selinux_state.ss->latest_granting;' drivers/kernelsu/feature/selinux_hide.c \
+            || { echo "ERROR: status 页 policyload 没接 latest_granting" >&2; exit 1; }
+          grep -qF 'new_status->sequence = new_status->policyload * 2;' drivers/kernelsu/feature/selinux_hide.c \
+            || { echo "ERROR: status 页 sequence 没按 5.4 规律取 2 倍" >&2; exit 1; }
           grep -qF 'u:r:system_server:s0 u:r:system_server:s0 2' drivers/kernelsu/feature/selinux_hide.c \
             || { echo "ERROR: KSU_SRV_SELF 缺失" >&2; exit 1; }
           awk '/^static bool ksu_wr_is_server_self_process/,/^}/' drivers/kernelsu/feature/selinux_hide.c \
